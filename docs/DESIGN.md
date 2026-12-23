@@ -22,41 +22,56 @@ then disconnected.
 **Conclusion:** now playing works for about 2/3 of popular stations with one generic method.
 The limit is bandwidth, not CPU, so **we can't watch all 70k stations all the time. We don't need to.**
 
-## 2. Budget
+## 2. Decisions (v0.1)
 
-Songs last ~3–4 min, so a check every 60–120 s catches nearly every song.
+| Topic | Decision |
+|---|---|
+| Language | **Rust** (tokio, axum, reqwest/rustls, rusqlite). ~9 MB binary, ~20 MB RAM |
+| Monitored set | Radio Browser **top 500** by clicks, refreshed daily |
+| Frequency | **Tier 1: 180 s.** A station drops to **tier 2: 600 s** when its info has not changed for 600 s, and returns to tier 1 on the next change. All configurable |
+| Other stations | **Checked on demand**, result cached **180 s**. No history |
+| Abuse protection | Cloudflare in front, plus per-IP limits and temporary bans in the app |
+| Hosting | Docker container behind Nginx Proxy Manager, image built by GitHub Actions to GHCR |
 
-| Stations watched | Interval | Checks/s | Bandwidth | Per month |
-|---|---|---|---|---|
-| 500 | 90 s | 5.6 | ~0.8 Mbit/s | ~270 GB |
-| 2,000 | 90 s | 22 | ~3.2 Mbit/s | ~1.1 TB |
-| 5,000 | 120 s | 42 | ~6 Mbit/s | ~2 TB |
+## 3. Budget
 
-A typical VPS includes 1–20 TB a month, so **2,000 stations watched at once** is a
-comfortable target for v1. Two techniques make this cheaper:
+| | Checks/s | Bandwidth | Per month |
+|---|---|---|---|
+| All 500 in tier 1 (worst case) | 2.8 | ~0.4 Mbit/s | ~130 GB |
+| Expected mix (~60% tier 1) | ~2 | ~0.3 Mbit/s | ~95 GB |
+| On-demand, at the global cap of 30/min | 0.5 | ~0.07 Mbit/s | ≤ 23 GB |
 
-1. **Server status endpoints** (§4.2): an Icecast `status-json.xsl` returns the titles of
-   *every* mount on a server in ~1–5 KB, so many stations cost one request. Shoutcast has
-   `/stats?json=1` (v2) and `/7.html` (v1).
-2. **Adaptive interval**: after a title change, check again sooner. When the title has stayed
-   the same for a long time (talk radio, a station that only shows its name), check less often,
-   up to every 10 min.
+Stations without titles, and talk stations, quickly settle in tier 2. Stations that are offline
+stay in tier 2 as well, since nothing changes.
 
-## 3. What we watch (the simple part)
+**Missed songs:** checks every 180 s miss songs shorter than about 3 min that fall between two
+checks. That's roughly 10–20% of songs on music stations. Lowering `RADIO_TIER1_INTERVAL_S`
+to 120 cuts this to ~5% for ~50% more traffic.
 
-Three sources decide which stations are watched:
+### On demand (stations outside the top 500)
 
-1. **On demand**: any API request for a station watches it for 48 h after the last request.
-   Clients like the Vibo Live Radio plugin keep the stations people actually listen to warm.
-2. **Popular**: Radio Browser's top N by `clickcount` (e.g. 500), refreshed daily.
-3. **Pinned**: a small list in the config.
+1. **Validation:** the uuid's format is checked. A uuid Radio Browser doesn't know is remembered for 1 h.
+2. **Cache:** a result less than `ONDEMAND_CACHE_S` old is served as is.
+3. **Single flight:** concurrent requests for the same station share one check.
+4. **Budget:** a check needs a token from the IP (`ONDEMAND_PER_IP_PER_MIN`) and from the
+   service (`ONDEMAND_GLOBAL_PER_MIN`). Without one, the last known result is returned
+   (`source: stale`), or `503` + `Retry-After` when there is none.
+5. **Station lookup:** the station's details come from Radio Browser `byuuid`, kept for 24 h.
+6. **Batches:** `/json/now?uuids=` never starts checks.
 
-Above the limit, on-demand stations are dropped by least recent request. A station that has
-been offline for 24 h moves to an hourly status check only.
+The API only ever takes a uuid, never a URL. Stream URLs come from Radio Browser and are
+checked against private, loopback and link-local ranges, both at DNS resolution and on every
+redirect. So nobody can use the service to reach internal addresses (SSRF).
 
-The whole Radio Browser station list is synced once a day (`/json/stations`, ~40 MB, or
-incrementally via `/json/stations/changed`). That gives us `url_resolved`, name, favicon and
-homepage for every uuid without asking per station.
+### Abuse protection
+
+1. **Cloudflare:** caching (`Cache-Control: max-age=30/60` on responses) and one rate-limit rule.
+2. **App:** a token bucket per client IP, taken from `CF-Connecting-IP`.
+   - 60 requests a minute.
+   - After 10 rejections within 5 minutes, the IP is blocked for 15 minutes.
+   - IPv6 clients are grouped per /64.
+   - Memory is bounded at 200k tracked clients; idle ones are dropped after 10 minutes.
+3. **Origin:** only Cloudflare may reach NPM (see DEPLOY.md). Otherwise `CF-Connecting-IP` could be forged.
 
 ## 4. How a check works
 
@@ -66,7 +81,7 @@ homepage for every uuid without asking per station.
 `server`), skip `metaint` bytes, parse `StreamTitle='…';`, disconnect.
 `.pls`/`.m3u` were already resolved by Radio Browser (`url_resolved`); we follow up to 5 redirects.
 
-### 4.2 Server status (cheaper, detected automatically)
+### 4.2 Server status (later: cheaper, detected automatically)
 When the `server` header says `Icecast 2.x`, try `{origin}/status-json.xsl` once. If it works
 and lists our mount, check that station through it from then on, grouped by host (one request
 per host per cycle). Same for Shoutcast v2 `/stats?sid=…&json=1`. Fall back to 4.1 on failure.
@@ -83,8 +98,8 @@ HLS streams carry titles as ID3 tags in segments or in `#EXTINF` attributes. Tha
 segment parsing. **Not in v1**, but these stations still get status and stream details.
 
 ### 4.5 Status
-Every check records: ok / http error / timeout / no audio, HTTP status, time to first byte.
-Uptime % is computed from those rows. Rows older than 7 days are rolled up hourly.
+Every check records: ok / http error / timeout / not audio, HTTP status, time to first byte.
+Uptime % is computed from those rows. They're kept `RADIO_CHECKS_DAYS` (7) days.
 
 ## 5. Images
 
@@ -112,28 +127,26 @@ v1 ships without a schedule. The field exists in the API as `null`.
 
 ## 7. Architecture
 
-One Node.js process (Node ≥ 24; built-in `node:sqlite`, `fetch`; no native dependencies):
+One Rust process (tokio + axum + reqwest/rustls + rusqlite/bundled SQLite):
 
 ```
               ┌──────────── node process ─────────────┐
 Radio Browser │ rb-sync (daily)  ──► stations table   │
- (daily sync) │ scheduler ─► checker pool (N=64)      │──► SQLite (WAL) ./data/radio.sqlite
+ (daily sync) │ scheduler ─► checker pool (N=32)      │──► SQLite (WAL) ./data/radio.sqlite
               │            └► coverart queue (slow)   │
-Clients ─────►│ HTTP API (node:http, ETag, cache hdrs)│
+Clients ─────►│ HTTP API (axum, rate limit, cache hdrs)│
               └───────────────────────────────────────┘
-          Caddy / Cloudflare in front (TLS, caching of /now for 15 s)
+          Cloudflare ─► Nginx Proxy Manager ─► container
 ```
 
-### Tables (sketch)
-- `stations(uuid PK, name, url, homepage, favicon, logo_url, codec, bitrate, server_kind, status_url, icy_* , updated_at)`
-- `watch(uuid PK, reason, last_requested_at, next_check_at, interval_s, fail_count)`
+### Tables
+- `stations(uuid PK, name, url, homepage, favicon, countrycode, codec, bitrate, tags, top_rank, fetched_at)`. `top_rank` is set for monitored stations
+- `stream_info(uuid PK, json, updated_at)`: what the stream reports about itself
 - `now(uuid PK, raw, artist, title, is_song, since, checked_at)`
-- `tracks(id PK, artist_norm, title_norm, artist, title, cover_url, cover_checked_at)` unique on the normalized pair
-- `plays(uuid, started_at, track_id NULL, raw)` index on (uuid, started_at DESC); kept 14 days
-- `checks(uuid, at, ok, http, ttfb_ms, err)` kept 7 days, then rolled up into `uptime_hourly`
+- `plays(uuid, started_at, raw, artist, title, is_song)`: monitored stations only, kept `HISTORY_DAYS`
+- `checks(uuid, at, ok, http_status, ttfb_ms, error)`: kept `CHECKS_DAYS`
 
-Storage estimate: 2,000 stations × ~15 plays/h × 24 h × 14 days ≈ 10M play rows ≈ ~1 GB.
-That's fine for SQLite. Retention is configurable.
+Storage at 500 stations: ~500 × 12 plays/h × 24 × 14 ≈ 2M play rows plus ~1.2M checks ≈ 300–400 MB.
 
 ### Being a good citizen
 - `User-Agent: ViboplrRadioAPI/<version> (+https://radio.viboplr.com)`
@@ -152,15 +165,17 @@ confirms or that several clients report. This should not be in the MVP.
 
 ## Roadmap
 
-**v0.1 MVP (aim: a weekend or two)**
-- RB daily sync, watch set (on demand + top 500), ICY checker, title cleaning
-- `now`, `history`, `status`, `stations/{uuid}`, batch `now`, `stats`
-- SQLite + retention jobs, systemd + Caddy deploy, a minimal landing page with docs
+**v0.1 (done)**
+- Radio Browser top 500 sync, ICY checker, title cleaning, tier 1 / tier 2 scheduling
+- On-demand checks with cache, single flight and budgets. SSRF protection
+- `stations/{uuid}`, `now`, `history`, `status`, batch `now`, `stats`
+- Per-IP rate limits and temporary bans, retention, Docker image, CI
 
 **v0.2**
-- Icecast/Shoutcast status endpoints, adaptive intervals
-- Station logo check, cover art queue
-- `tracks/search`, Vibo Live Radio plugin uses the API for "Songs heard" and status
+- Icecast/Shoutcast status endpoints, which make one request per server
+- Station logo check, cover art lookups
+- `tracks/search`; the Vibo Live Radio plugin uses the API for "Songs heard" and status
+- Shoutcast v1 (`ICY 200 OK` status line) support
 
 **v0.3+**
-- HLS metadata, inferred + community schedules, contributed titles, public daily dumps
+- HLS metadata, inferred and community schedules, contributed titles, public daily dumps

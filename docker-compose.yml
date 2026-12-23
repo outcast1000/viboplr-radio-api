@@ -1,0 +1,28 @@
+# Runs behind Nginx Proxy Manager: no port is published on the host.
+# NPM forwards radio.viboplr.com to http://viboplr-radio-api:8080 over the shared network.
+services:
+  viboplr-radio-api:
+    image: ghcr.io/outcast1000/viboplr-radio-api:latest
+    container_name: viboplr-radio-api
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - radio-data:/data
+    networks:
+      - proxy
+    mem_limit: 128m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+networks:
+  proxy:
+    external: true
+    # The Docker network NPM is on: `docker network ls`
+    name: ${NPM_NETWORK:-npm_default}
+
+volumes:
+  radio-data:

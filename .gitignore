@@ -3,3 +3,8 @@ data/
 *.sqlite
 *.sqlite-*
 .env
+
+
+# Added by cargo
+
+/target

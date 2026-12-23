@@ -1,33 +1,73 @@
 # Deploying to the VPS (radio.viboplr.com)
 
-The plan, so far. It will be updated when the code exists.
+Cloudflare (proxied DNS) → Nginx Proxy Manager → `viboplr-radio-api` container.
 
-## DNS / TLS
-`radio.viboplr.com` currently resolves to Cloudflare addresses, so the record is **proxied**.
-Either:
-- keep the Cloudflare proxy (free caching of `/now`, hides the VPS IP): set SSL mode **Full (strict)**
-  and use a Cloudflare Origin Certificate in Caddy, or
-- switch the record to DNS-only and let Caddy get a Let's Encrypt certificate automatically.
+## 1. Image
+GitHub Actions builds `ghcr.io/outcast1000/viboplr-radio-api:latest` on every push to `main`
+(and `:X.Y.Z` for a `vX.Y.Z` tag). The first time, make the package public: GitHub → your
+profile → Packages → viboplr-radio-api → Package settings → Change visibility. Otherwise
+`docker login ghcr.io` on the VPS.
 
-## Server
-- Node ≥ 24 (built-in `node:sqlite`), no build step, no native modules
-- User `radioapi`, app in `/opt/viboplr-radio-api`, data in `/var/lib/viboplr-radio-api`
-- systemd unit `viboplr-radio-api.service` (`Restart=always`, `MemoryMax=512M`)
-- Caddy as the reverse proxy on :443 → `127.0.0.1:8080`
-
-```caddy
-radio.viboplr.com {
-    encode zstd gzip
-    reverse_proxy 127.0.0.1:8080
-}
+## 2. Container
+```bash
+mkdir -p /opt/viboplr-radio-api && cd /opt/viboplr-radio-api
+curl -O https://raw.githubusercontent.com/outcast1000/viboplr-radio-api/main/docker-compose.yml
+curl -o .env https://raw.githubusercontent.com/outcast1000/viboplr-radio-api/main/.env.example   # edit if needed
+docker network ls                       # find NPM's network, e.g. npm_default
+NPM_NETWORK=npm_default docker compose up -d
+docker compose logs -f
 ```
+No port is published. NPM reaches the container by name over the shared network.
 
-## Resources (v1 target: 2,000 stations watched)
-- 1 vCPU, 1 GB RAM, ~5 GB disk
-- ~3 Mbit/s outbound-initiated traffic, ~1 TB/month. Check the VPS plan's transfer limit.
+Update: `docker compose pull && docker compose up -d`.
 
-## Updates
-`git pull && npm ci --omit=dev && systemctl restart viboplr-radio-api`. Later: a GitHub Action over SSH.
+## 3. Nginx Proxy Manager
+**Proxy Host:**
+- Domain: `radio.viboplr.com`
+- Scheme: `http`
+- Forward host: `viboplr-radio-api`
+- Port: `8080`
+- Block common exploits: on
+- Websockets: off
+
+**SSL:** for Cloudflare "Full (strict)", use a Cloudflare Origin Certificate added as a custom
+certificate (or a Let's Encrypt DNS challenge with a Cloudflare API token).
+
+**Advanced (optional, a second rate limit in nginx):**
+1. Create `/data/nginx/custom/http_top.conf` in NPM's data volume:
+   ```nginx
+   limit_req_zone $http_cf_connecting_ip zone=radioapi:10m rate=5r/s;
+   ```
+2. In the proxy host's Advanced tab add:
+   ```nginx
+   limit_req zone=radioapi burst=30 nodelay;
+   limit_req_status 429;
+   ```
+
+**Only let Cloudflare reach the origin.** The app trusts the `CF-Connecting-IP` header, so a
+client that reaches NPM directly could fake its IP. Pick one:
+- **Firewall:** allow ports 80/443 only from [Cloudflare's IP ranges](https://www.cloudflare.com/ips/), e.g. with `ufw`, or
+- **NPM Access List:** "Allow" Cloudflare's ranges, "Deny all", attached to this proxy host, or
+- **Cloudflare Tunnel:** no open ports at all.
+
+## 4. Cloudflare
+- **DNS:** `radio` record proxied (orange cloud). It already is.
+- **SSL/TLS:** Full (strict).
+- **Caching:** Cloudflare doesn't cache JSON by default. Add a Cache Rule:
+  hostname equals `radio.viboplr.com` AND URI path starts with `/json/` → Eligible for cache,
+  Edge TTL: "Use cache-control header". The responses send `max-age=30` (now/station/status) and `60` (history, stats).
+- **Rate limiting** (Security → WAF → Rate limiting rules, one rule on the free plan):
+  path starts with `/json/` → 100 requests / 10 s per IP → Block for 10 s.
+
+## 5. Checks
+```bash
+curl -s https://radio.viboplr.com/health
+curl -s https://radio.viboplr.com/json/stats | jq
+```
+`/json/stats` shows how many stations are in tier 1 and tier 2, checks in the last hour, and clients blocked.
+
+## Resources
+~20 MB RAM (limit 128 MB), negligible CPU, ~100 GB/month of traffic, a few hundred MB of disk.
 
 ## Backups
-`sqlite3 radio.sqlite ".backup …"` nightly. History is short-lived by design, so losing it isn't critical.
+History is short-lived by design. If wanted: `docker run --rm -v viboplr-radio-api_radio-data:/d alpine tar czf - /d > backup.tgz`.

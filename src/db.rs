@@ -1,0 +1,375 @@
+//! SQLite storage. One connection behind a mutex; every call runs on the
+//! blocking pool so the async workers never wait on disk.
+
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+use crate::icy::{Cleaned, Probe};
+use crate::rb::RbStation;
+
+#[derive(Clone)]
+pub struct Db(Arc<Mutex<Connection>>);
+
+const SCHEMA: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = OFF;
+CREATE TABLE IF NOT EXISTS stations (
+    uuid TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    homepage TEXT,
+    favicon TEXT,
+    countrycode TEXT,
+    codec TEXT,
+    bitrate INTEGER,
+    tags TEXT,
+    top_rank INTEGER,
+    fetched_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS stations_top ON stations(top_rank) WHERE top_rank IS NOT NULL;
+CREATE TABLE IF NOT EXISTS stream_info (
+    uuid TEXT PRIMARY KEY,
+    json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS now (
+    uuid TEXT PRIMARY KEY,
+    raw TEXT,
+    artist TEXT,
+    title TEXT,
+    is_song INTEGER NOT NULL DEFAULT 0,
+    since INTEGER NOT NULL,
+    checked_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS plays (
+    id INTEGER PRIMARY KEY,
+    uuid TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    raw TEXT NOT NULL,
+    artist TEXT,
+    title TEXT,
+    is_song INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS plays_station ON plays(uuid, started_at DESC);
+CREATE INDEX IF NOT EXISTS plays_started ON plays(started_at);
+CREATE TABLE IF NOT EXISTS checks (
+    uuid TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    ok INTEGER NOT NULL,
+    http_status INTEGER,
+    ttfb_ms INTEGER,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS checks_station ON checks(uuid, at DESC);
+CREATE INDEX IF NOT EXISTS checks_at ON checks(at);
+"#;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Station {
+    pub uuid: String,
+    pub name: String,
+    pub url: String,
+    pub homepage: Option<String>,
+    pub favicon: Option<String>,
+    pub countrycode: Option<String>,
+    pub codec: Option<String>,
+    pub bitrate: Option<i64>,
+    pub tags: Option<String>,
+    pub top_rank: Option<i64>,
+    pub fetched_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Now {
+    pub raw: Option<String>,
+    pub artist: Option<String>,
+    pub title: Option<String>,
+    pub is_song: bool,
+    pub since: i64,
+    pub checked_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Play {
+    pub started_at: i64,
+    pub raw: String,
+    pub artist: Option<String>,
+    pub title: Option<String>,
+    pub is_song: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Check {
+    pub at: i64,
+    pub ok: bool,
+    pub http_status: Option<i64>,
+    pub ttfb_ms: Option<i64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Uptime {
+    pub uptime_24h: Option<f64>,
+    pub uptime_7d: Option<f64>,
+    pub checks_24h: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct DbStats {
+    pub plays_stored: i64,
+    pub checks_last_hour: i64,
+    pub stations_known: i64,
+}
+
+fn station_row(r: &rusqlite::Row) -> rusqlite::Result<Station> {
+    Ok(Station {
+        uuid: r.get(0)?,
+        name: r.get(1)?,
+        url: r.get(2)?,
+        homepage: r.get(3)?,
+        favicon: r.get(4)?,
+        countrycode: r.get(5)?,
+        codec: r.get(6)?,
+        bitrate: r.get(7)?,
+        tags: r.get(8)?,
+        top_rank: r.get(9)?,
+        fetched_at: r.get(10)?,
+    })
+}
+
+const STATION_COLS: &str = "uuid, name, url, homepage, favicon, countrycode, codec, bitrate, tags, top_rank, fetched_at";
+
+fn upsert_station(c: &Connection, s: &RbStation, top_rank: Option<i64>, now: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO stations (uuid, name, url, homepage, favicon, countrycode, codec, bitrate, tags, top_rank, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(uuid) DO UPDATE SET name=excluded.name, url=excluded.url, homepage=excluded.homepage,
+           favicon=excluded.favicon, countrycode=excluded.countrycode, codec=excluded.codec,
+           bitrate=excluded.bitrate, tags=excluded.tags, top_rank=excluded.top_rank, fetched_at=excluded.fetched_at",
+        params![s.stationuuid, s.name.trim(), s.stream_url(), none_if_empty(&s.homepage), none_if_empty(&s.favicon),
+            none_if_empty(&s.countrycode), none_if_empty(&s.codec), s.bitrate, none_if_empty(&s.tags), top_rank, now],
+    )?;
+    Ok(())
+}
+
+fn none_if_empty(s: &Option<String>) -> Option<&str> {
+    s.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+impl Db {
+    pub fn open(path: &str) -> rusqlite::Result<Self> {
+        if let Some(dir) = std::path::Path::new(path).parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let c = Connection::open(path)?;
+        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        c.execute_batch(SCHEMA)?;
+        Ok(Db(Arc::new(Mutex::new(c))))
+    }
+
+    pub async fn call<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&mut Connection) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let db = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut c = db.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut c)
+        })
+        .await
+        .expect("db task panicked")
+    }
+
+    /// Replaces the monitored set with Radio Browser's current top list.
+    pub async fn replace_top(&self, list: Vec<RbStation>, now: i64) -> rusqlite::Result<()> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            tx.execute("UPDATE stations SET top_rank = NULL WHERE top_rank IS NOT NULL", [])?;
+            for (i, s) in list.iter().enumerate() {
+                upsert_station(&tx, s, Some(i as i64 + 1), now)?;
+            }
+            tx.commit()
+        })
+        .await
+    }
+
+    pub async fn save_station(&self, s: RbStation, now: i64) -> rusqlite::Result<()> {
+        self.call(move |c| {
+            // Keep the top rank, if any: only the daily sync changes it.
+            let rank: Option<i64> = c
+                .query_row("SELECT top_rank FROM stations WHERE uuid = ?1", [&s.stationuuid], |r| r.get(0))
+                .optional()?
+                .flatten();
+            upsert_station(c, &s, rank, now)
+        })
+        .await
+    }
+
+    pub async fn top_stations(&self) -> rusqlite::Result<Vec<Station>> {
+        self.call(|c| {
+            let mut st = c.prepare(&format!("SELECT {STATION_COLS} FROM stations WHERE top_rank IS NOT NULL ORDER BY top_rank"))?;
+            let rows = st.query_map([], station_row)?;
+            rows.collect()
+        })
+        .await
+    }
+
+    pub async fn station(&self, uuid: String) -> rusqlite::Result<Option<Station>> {
+        self.call(move |c| {
+            c.query_row(&format!("SELECT {STATION_COLS} FROM stations WHERE uuid = ?1"), [uuid], station_row).optional()
+        })
+        .await
+    }
+
+    pub async fn now(&self, uuid: String) -> rusqlite::Result<Option<Now>> {
+        self.call(move |c| now_row(c, &uuid)).await
+    }
+
+    pub async fn now_many(&self, uuids: Vec<String>) -> rusqlite::Result<Vec<(String, Option<String>, Option<Now>)>> {
+        self.call(move |c| {
+            uuids
+                .into_iter()
+                .map(|u| {
+                    let name: Option<String> = c.query_row("SELECT name FROM stations WHERE uuid = ?1", [&u], |r| r.get(0)).optional()?;
+                    let n = now_row(c, &u)?;
+                    Ok((u, name, n))
+                })
+                .collect()
+        })
+        .await
+    }
+
+    pub async fn stream_info(&self, uuid: String) -> rusqlite::Result<Option<serde_json::Value>> {
+        self.call(move |c| {
+            let s: Option<String> = c.query_row("SELECT json FROM stream_info WHERE uuid = ?1", [uuid], |r| r.get(0)).optional()?;
+            Ok(s.and_then(|s| serde_json::from_str(&s).ok()))
+        })
+        .await
+    }
+
+    /// Stores one check. Returns true when the title changed.
+    /// `record_play`: add a history row on change (monitored stations only).
+    pub async fn save_check(&self, uuid: String, probe: Probe, cleaned: Option<Cleaned>, record_play: bool, now: i64) -> rusqlite::Result<bool> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO checks (uuid, at, ok, http_status, ttfb_ms, error) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![uuid, now, probe.ok, probe.http_status, probe.ttfb_ms, probe.error],
+            )?;
+            let mut changed = false;
+            if probe.ok {
+                if let Some(info) = &probe.info {
+                    tx.execute(
+                        "INSERT INTO stream_info (uuid, json, updated_at) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(uuid) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
+                        params![uuid, serde_json::to_string(info).unwrap_or_default(), now],
+                    )?;
+                }
+                let prev: Option<Option<String>> = tx.query_row("SELECT raw FROM now WHERE uuid = ?1", [&uuid], |r| r.get(0)).optional()?;
+                let cl = cleaned.unwrap_or(Cleaned { artist: None, title: None, is_song: false });
+                match prev {
+                    Some(p) if p == probe.title => {
+                        tx.execute("UPDATE now SET checked_at = ?2 WHERE uuid = ?1", params![uuid, now])?;
+                    }
+                    _ => {
+                        changed = true;
+                        tx.execute(
+                            "INSERT INTO now (uuid, raw, artist, title, is_song, since, checked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                             ON CONFLICT(uuid) DO UPDATE SET raw = excluded.raw, artist = excluded.artist, title = excluded.title,
+                               is_song = excluded.is_song, since = excluded.since, checked_at = excluded.checked_at",
+                            params![uuid, probe.title, cl.artist, cl.title, cl.is_song, now],
+                        )?;
+                        if record_play {
+                            if let Some(raw) = &probe.title {
+                                tx.execute(
+                                    "INSERT INTO plays (uuid, started_at, raw, artist, title, is_song) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                    params![uuid, now, raw, cl.artist, cl.title, cl.is_song],
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(changed)
+        })
+        .await
+    }
+
+    pub async fn history(&self, uuid: String, limit: u32, before: Option<i64>, songs_only: bool) -> rusqlite::Result<Vec<Play>> {
+        self.call(move |c| {
+            let mut st = c.prepare(
+                "SELECT started_at, raw, artist, title, is_song FROM plays
+                 WHERE uuid = ?1 AND started_at < ?2 AND (?3 = 0 OR is_song = 1)
+                 ORDER BY started_at DESC LIMIT ?4",
+            )?;
+            let rows = st.query_map(params![uuid, before.unwrap_or(i64::MAX), songs_only, limit], |r| {
+                Ok(Play { started_at: r.get(0)?, raw: r.get(1)?, artist: r.get(2)?, title: r.get(3)?, is_song: r.get(4)? })
+            })?;
+            rows.collect()
+        })
+        .await
+    }
+
+    pub async fn last_checks(&self, uuid: String, limit: u32) -> rusqlite::Result<Vec<Check>> {
+        self.call(move |c| {
+            let mut st = c.prepare("SELECT at, ok, http_status, ttfb_ms, error FROM checks WHERE uuid = ?1 ORDER BY at DESC LIMIT ?2")?;
+            let rows = st.query_map(params![uuid, limit], |r| {
+                Ok(Check { at: r.get(0)?, ok: r.get(1)?, http_status: r.get(2)?, ttfb_ms: r.get(3)?, error: r.get(4)? })
+            })?;
+            rows.collect()
+        })
+        .await
+    }
+
+    pub async fn uptime(&self, uuid: String, now: i64) -> rusqlite::Result<Uptime> {
+        self.call(move |c| {
+            let q = |since: i64| -> rusqlite::Result<(Option<f64>, i64)> {
+                c.query_row("SELECT AVG(ok), COUNT(*) FROM checks WHERE uuid = ?1 AND at >= ?2", params![uuid, since], |r| Ok((r.get(0)?, r.get(1)?)))
+            };
+            let (d1, n1) = q(now - 86_400)?;
+            let (d7, _) = q(now - 7 * 86_400)?;
+            let round = |v: Option<f64>| v.map(|v| (v * 1000.0).round() / 1000.0);
+            Ok(Uptime { uptime_24h: round(d1), uptime_7d: round(d7), checks_24h: n1 })
+        })
+        .await
+    }
+
+    pub async fn stats(&self, now: i64) -> rusqlite::Result<DbStats> {
+        self.call(move |c| {
+            Ok(DbStats {
+                plays_stored: c.query_row("SELECT COUNT(*) FROM plays", [], |r| r.get(0))?,
+                checks_last_hour: c.query_row("SELECT COUNT(*) FROM checks WHERE at >= ?1", [now - 3600], |r| r.get(0))?,
+                stations_known: c.query_row("SELECT COUNT(*) FROM stations", [], |r| r.get(0))?,
+            })
+        })
+        .await
+    }
+
+    /// Deletes rows past their retention. Returns (plays, checks) deleted.
+    pub async fn prune(&self, history_days: u32, checks_days: u32, now: i64) -> rusqlite::Result<(usize, usize)> {
+        self.call(move |c| {
+            let p = c.execute("DELETE FROM plays WHERE started_at < ?1", [now - history_days as i64 * 86_400])?;
+            let k = c.execute("DELETE FROM checks WHERE at < ?1", [now - checks_days as i64 * 86_400])?;
+            // Unmonitored stations nobody asked about for a while.
+            let old = now - checks_days as i64 * 86_400;
+            c.execute("DELETE FROM now WHERE checked_at < ?1 AND uuid NOT IN (SELECT uuid FROM stations WHERE top_rank IS NOT NULL)", [old])?;
+            c.execute("DELETE FROM stream_info WHERE updated_at < ?1 AND uuid NOT IN (SELECT uuid FROM stations WHERE top_rank IS NOT NULL)", [old])?;
+            c.execute("DELETE FROM stations WHERE fetched_at < ?1 AND top_rank IS NULL", [old])?;
+            c.execute_batch("PRAGMA optimize;")?;
+            Ok((p, k))
+        })
+        .await
+    }
+}
+
+fn now_row(c: &Connection, uuid: &str) -> rusqlite::Result<Option<Now>> {
+    c.query_row("SELECT raw, artist, title, is_song, since, checked_at FROM now WHERE uuid = ?1", [uuid], |r| {
+        Ok(Now { raw: r.get(0)?, artist: r.get(1)?, title: r.get(2)?, is_song: r.get(3)?, since: r.get(4)?, checked_at: r.get(5)? })
+    })
+    .optional()
+}

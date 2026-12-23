@@ -1,0 +1,380 @@
+//! HTTP API.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use axum::{Extension, Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::db::{Now, Station};
+use crate::ratelimit::{Kind, Verdict};
+use crate::{iso, now_ts, AppState};
+
+#[derive(Clone, Copy)]
+struct ClientIp(IpAddr);
+
+pub fn router(st: Arc<AppState>) -> Router {
+    let api = Router::new()
+        .route("/json/stations/{uuid}", get(station))
+        .route("/json/stations/{uuid}/now", get(station_now))
+        .route("/json/stations/{uuid}/history", get(history))
+        .route("/json/stations/{uuid}/status", get(status))
+        .route("/json/now", get(now_batch))
+        .route("/json/stats", get(stats))
+        .layer(middleware::from_fn_with_state(st.clone(), rate_limit));
+    Router::new()
+        .route("/", get(index))
+        .route("/health", get(|| async { "ok" }))
+        .merge(api)
+        .fallback(|| async { err(StatusCode::NOT_FOUND, "not found", None) })
+        .layer(middleware::from_fn(common_headers))
+        .with_state(st)
+}
+
+// ---------- errors and helpers ----------
+
+fn err(code: StatusCode, msg: &str, retry_after: Option<u64>) -> Response {
+    let mut r = (code, Json(json!({ "error": msg, "retry_after": retry_after }))).into_response();
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(s) = retry_after {
+        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(s));
+    }
+    r
+}
+
+fn ok(v: Value, max_age: u32) -> Response {
+    let mut r = Json(v).into_response();
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_str(&format!("public, max-age={max_age}")).unwrap());
+    r
+}
+
+fn internal(e: impl std::fmt::Display) -> Response {
+    tracing::error!("{e}");
+    err(StatusCode::INTERNAL_SERVER_ERROR, "internal error", None)
+}
+
+fn valid_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.chars().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() })
+}
+
+fn now_json(n: &Option<Now>) -> Value {
+    match n {
+        None => Value::Null,
+        Some(n) => json!({
+            "raw": n.raw, "artist": n.artist, "title": n.title, "is_song": n.is_song,
+            "since": iso(n.since), "checked_at": iso(n.checked_at),
+        }),
+    }
+}
+
+fn station_json(s: &Station) -> Value {
+    json!({
+        "stationuuid": s.uuid, "name": s.name, "homepage": s.homepage, "favicon": s.favicon,
+        "countrycode": s.countrycode, "codec": s.codec, "bitrate": s.bitrate, "tags": s.tags,
+        "top_rank": s.top_rank,
+    })
+}
+
+async fn common_headers(req: Request, next: Next) -> Response {
+    let mut r = next.run(req).await;
+    let h = r.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    r
+}
+
+fn client_ip(st: &AppState, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
+    if !st.cfg.client_ip_header.is_empty() {
+        if let Some(ip) = headers
+            .get(st.cfg.client_ip_header.as_str())
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.trim().parse().ok())
+        {
+            return ip;
+        }
+    }
+    peer.ip()
+}
+
+async fn rate_limit(State(st): State<Arc<AppState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, mut req: Request, next: Next) -> Response {
+    let ip = client_ip(&st, req.headers(), peer);
+    match st.limiter.check(ip, Kind::Request) {
+        Verdict::Allow => {
+            req.extensions_mut().insert(ClientIp(ip));
+            next.run(req).await
+        }
+        Verdict::Limited(s) => {
+            st.stats.rate_limited.fetch_add(1, Ordering::Relaxed);
+            err(StatusCode::TOO_MANY_REQUESTS, "too many requests", Some(s))
+        }
+        Verdict::Banned(s) => {
+            st.stats.rate_limited.fetch_add(1, Ordering::Relaxed);
+            err(StatusCode::TOO_MANY_REQUESTS, "too many requests; temporarily blocked", Some(s))
+        }
+    }
+}
+
+// ---------- resolving a station (monitored, cached or live) ----------
+
+struct Resolved {
+    station: Station,
+    monitored: bool,
+    tier: Option<u8>,
+    now: Option<Now>,
+    /// monitor | cache | live | stale | unavailable
+    source: &'static str,
+}
+
+async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved, Response> {
+    if !valid_uuid(uuid) {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid station uuid", None));
+    }
+    let uuid = uuid.to_ascii_lowercase();
+    let t = now_ts();
+
+    let tier = st.watched.read().await.get(&uuid).map(|w| w.tier(st, t));
+    if tier.is_some() {
+        let station = st.db.station(uuid.clone()).await.map_err(internal)?;
+        let now = st.db.now(uuid.clone()).await.map_err(internal)?;
+        if let Some(station) = station {
+            return Ok(Resolved { station, monitored: true, tier, now, source: "monitor" });
+        }
+    }
+
+    if st.unknown_recent(&uuid) {
+        return Err(err(StatusCode::NOT_FOUND, "station not found in Radio Browser", None));
+    }
+
+    let cache = st.cfg.ondemand_cache.as_secs() as i64;
+    let mut station = st.db.station(uuid.clone()).await.map_err(internal)?;
+    let mut now = st.db.now(uuid.clone()).await.map_err(internal)?;
+    let fresh = |n: &Option<Now>| n.as_ref().is_some_and(|n| t - n.checked_at < cache);
+    if let (Some(s), true) = (&station, fresh(&now)) {
+        return Ok(Resolved { station: s.clone(), monitored: false, tier: None, now, source: "cache" });
+    }
+
+    // One live check per station at a time; others wait and get its result.
+    let lock = st.inflight_lock(&uuid);
+    let _guard = lock.lock().await;
+    station = st.db.station(uuid.clone()).await.map_err(internal)?;
+    now = st.db.now(uuid.clone()).await.map_err(internal)?;
+    if let (Some(s), true) = (&station, fresh(&now)) {
+        return Ok(Resolved { station: s.clone(), monitored: false, tier: None, now, source: "cache" });
+    }
+
+    // Budget: per IP first, then service-wide.
+    let denied = match st.limiter.check(ip, Kind::Live) {
+        Verdict::Allow if st.limiter.take_global_live() => None,
+        Verdict::Allow => Some(30),
+        Verdict::Limited(s) | Verdict::Banned(s) => Some(s),
+    };
+    if let Some(retry) = denied {
+        st.stats.live_denied.fetch_add(1, Ordering::Relaxed);
+        return match station {
+            Some(s) => Ok(Resolved { station: s, monitored: false, tier: None, source: if now.is_some() { "stale" } else { "unavailable" }, now }),
+            None => Err(err(StatusCode::SERVICE_UNAVAILABLE, "this station is not monitored and the live check budget is used up; try again later", Some(retry))),
+        };
+    }
+
+    let ttl = st.cfg.station_info_ttl.as_secs() as i64;
+    if station.as_ref().is_none_or(|s| t - s.fetched_at >= ttl) {
+        match st.rb.by_uuid(&uuid).await {
+            Ok(Some(rb)) => {
+                st.db.save_station(rb, t).await.map_err(internal)?;
+                station = st.db.station(uuid.clone()).await.map_err(internal)?;
+            }
+            Ok(None) => {
+                st.remember_unknown(&uuid);
+                return Err(err(StatusCode::NOT_FOUND, "station not found in Radio Browser", None));
+            }
+            Err(e) if station.is_none() => {
+                tracing::warn!("Radio Browser lookup failed: {e}");
+                return Err(err(StatusCode::BAD_GATEWAY, "Radio Browser is not reachable", Some(60)));
+            }
+            Err(_) => {} // keep the old copy
+        }
+    }
+    let Some(station) = station else { return Err(internal("station vanished")) };
+
+    st.stats.live_checks.fetch_add(1, Ordering::Relaxed);
+    crate::check_station(st, &uuid, &station.name, &station.url, false).await;
+    let now = st.db.now(uuid.clone()).await.map_err(internal)?;
+    Ok(Resolved { station, monitored: false, tier: None, now, source: "live" })
+}
+
+// ---------- handlers ----------
+
+async fn station(State(st): State<Arc<AppState>>, Extension(ClientIp(ip)): Extension<ClientIp>, Path(uuid): Path<String>) -> Response {
+    let r = match resolve(&st, &uuid, ip).await {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let t = now_ts();
+    let u = r.station.uuid.clone();
+    let (stream, checks, uptime) = match (
+        st.db.stream_info(u.clone()).await,
+        st.db.last_checks(u.clone(), 1).await,
+        st.db.uptime(u.clone(), t).await,
+    ) {
+        (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return internal(e),
+    };
+    let last = checks.first();
+    let mut v = station_json(&r.station);
+    let o = v.as_object_mut().unwrap();
+    o.insert("monitored".into(), json!(r.monitored));
+    o.insert("tier".into(), json!(r.tier));
+    o.insert("now".into(), now_json(&r.now));
+    o.insert("now_source".into(), json!(r.source));
+    o.insert("stream".into(), stream.unwrap_or(Value::Null));
+    o.insert("status".into(), json!({
+        "online": last.map(|c| c.ok),
+        "last_check": last.map(|c| iso(c.at)),
+        "http_status": last.and_then(|c| c.http_status),
+        "ttfb_ms": last.and_then(|c| c.ttfb_ms),
+        "error": last.and_then(|c| c.error.clone()),
+        "uptime_24h": uptime.uptime_24h,
+        "uptime_7d": uptime.uptime_7d,
+    }));
+    o.insert("schedule".into(), Value::Null);
+    ok(v, 30)
+}
+
+async fn station_now(State(st): State<Arc<AppState>>, Extension(ClientIp(ip)): Extension<ClientIp>, Path(uuid): Path<String>) -> Response {
+    match resolve(&st, &uuid, ip).await {
+        Ok(r) => ok(json!({
+            "stationuuid": r.station.uuid, "name": r.station.name, "monitored": r.monitored,
+            "source": r.source, "now": now_json(&r.now),
+        }), 30),
+        Err(e) => e,
+    }
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    limit: Option<u32>,
+    before: Option<String>,
+    all: Option<bool>,
+}
+
+fn parse_time(s: &str) -> Option<i64> {
+    s.parse::<i64>().ok().or_else(|| chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp()))
+}
+
+async fn history(State(st): State<Arc<AppState>>, Path(uuid): Path<String>, Query(q): Query<HistoryQuery>) -> Response {
+    if !valid_uuid(&uuid) {
+        return err(StatusCode::BAD_REQUEST, "invalid station uuid", None);
+    }
+    let uuid = uuid.to_ascii_lowercase();
+    let before = match q.before.as_deref().map(parse_time) {
+        Some(None) => return err(StatusCode::BAD_REQUEST, "before: use an ISO 8601 time or unix seconds", None),
+        Some(Some(t)) => Some(t),
+        None => None,
+    };
+    let monitored = st.watched.read().await.contains_key(&uuid);
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let plays = match st.db.history(uuid.clone(), limit, before, !q.all.unwrap_or(false)).await {
+        Ok(p) => p,
+        Err(e) => return internal(e),
+    };
+    let plays: Vec<Value> = plays
+        .iter()
+        .map(|p| json!({ "started_at": iso(p.started_at), "raw": p.raw, "artist": p.artist, "title": p.title, "is_song": p.is_song }))
+        .collect();
+    ok(json!({ "stationuuid": uuid, "monitored": monitored, "history_days": st.cfg.history_days, "plays": plays }), 60)
+}
+
+async fn status(State(st): State<Arc<AppState>>, Path(uuid): Path<String>) -> Response {
+    if !valid_uuid(&uuid) {
+        return err(StatusCode::BAD_REQUEST, "invalid station uuid", None);
+    }
+    let uuid = uuid.to_ascii_lowercase();
+    let t = now_ts();
+    let tier = st.watched.read().await.get(&uuid).map(|w| w.tier(&st, t));
+    let (checks, uptime) = match (st.db.last_checks(uuid.clone(), 20).await, st.db.uptime(uuid.clone(), t).await) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return internal(e),
+    };
+    let checks: Vec<Value> = checks
+        .iter()
+        .map(|c| json!({ "at": iso(c.at), "ok": c.ok, "http_status": c.http_status, "ttfb_ms": c.ttfb_ms, "error": c.error }))
+        .collect();
+    ok(json!({
+        "stationuuid": uuid, "monitored": tier.is_some(), "tier": tier,
+        "online": checks.first().map(|c| c["ok"].clone()),
+        "uptime_24h": uptime.uptime_24h, "uptime_7d": uptime.uptime_7d, "checks_24h": uptime.checks_24h,
+        "checks": checks,
+    }), 30)
+}
+
+#[derive(Deserialize)]
+struct BatchQuery {
+    uuids: String,
+}
+
+/// Cached data only: a batch never starts live checks.
+async fn now_batch(State(st): State<Arc<AppState>>, Query(q): Query<BatchQuery>) -> Response {
+    let mut uuids: Vec<String> = q.uuids.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+    uuids.dedup();
+    if uuids.is_empty() || uuids.len() > st.cfg.batch_max {
+        return err(StatusCode::BAD_REQUEST, &format!("give 1 to {} comma separated uuids", st.cfg.batch_max), None);
+    }
+    if let Some(bad) = uuids.iter().find(|u| !valid_uuid(u)) {
+        return err(StatusCode::BAD_REQUEST, &format!("invalid station uuid: {bad}"), None);
+    }
+    let rows = match st.db.now_many(uuids).await {
+        Ok(r) => r,
+        Err(e) => return internal(e),
+    };
+    let w = st.watched.read().await;
+    let out: Vec<Value> = rows
+        .iter()
+        .map(|(u, name, n)| json!({ "stationuuid": u, "name": name, "monitored": w.contains_key(u), "now": now_json(n) }))
+        .collect();
+    ok(Value::Array(out), 30)
+}
+
+async fn stats(State(st): State<Arc<AppState>>) -> Response {
+    let t = now_ts();
+    let db = match st.db.stats(t).await {
+        Ok(s) => s,
+        Err(e) => return internal(e),
+    };
+    let (tier1, tier2) = {
+        let w = st.watched.read().await;
+        let t1 = w.values().filter(|x| x.tier(&st, t) == 1).count();
+        (t1, w.len() - t1)
+    };
+    let (ips, banned) = st.limiter.tracked();
+    let s = &st.stats;
+    ok(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_s": st.started.elapsed().as_secs(),
+        "monitored": tier1 + tier2, "tier1": tier1, "tier2": tier2,
+        "tier1_interval_s": st.cfg.tier1_interval.as_secs(), "tier2_interval_s": st.cfg.tier2_interval.as_secs(),
+        "tier2_after_s": st.cfg.tier2_after.as_secs(), "ondemand_cache_s": st.cfg.ondemand_cache.as_secs(),
+        "checks_last_hour": db.checks_last_hour, "plays_stored": db.plays_stored, "stations_known": db.stations_known,
+        "scheduled_checks": s.scheduled_checks.load(Ordering::Relaxed),
+        "live_checks": s.live_checks.load(Ordering::Relaxed),
+        "live_denied": s.live_denied.load(Ordering::Relaxed),
+        "rate_limited": s.rate_limited.load(Ordering::Relaxed),
+        "clients_tracked": ips, "clients_blocked": banned,
+    }), 60)
+}
+
+async fn index() -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "public, max-age=3600")],
+        Html(include_str!("index.html")),
+    )
+}
+

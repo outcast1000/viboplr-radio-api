@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Viboplr Radio API</title>
+<style>
+  body { font: 16px/1.55 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; color: #222; }
+  code, pre { font: 14px ui-monospace, monospace; background: #f3f3f3; border-radius: 4px; }
+  code { padding: .1em .3em; } pre { padding: .8em; overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; } td { border-top: 1px solid #ddd; padding: .35em .4em; vertical-align: top; }
+  @media (prefers-color-scheme: dark) { body { background: #151515; color: #ddd; } code, pre { background: #262626; } td { border-color: #333; } a { color: #8ab4f8; } }
+</style>
+</head>
+<body>
+<h1>Viboplr Radio API</h1>
+<p>A free companion to <a href="https://www.radio-browser.info">Radio Browser</a>: what internet radio stations
+are playing now, what they played recently, and whether they are online. Stations are identified by their
+Radio Browser <code>stationuuid</code>.</p>
+<p>The most clicked Radio Browser stations are monitored continuously. Other stations are checked when you ask,
+and that answer is cached for a few minutes. No key or account. Please send a descriptive <code>User-Agent</code>
+and keep requests reasonable: each IP has a rate limit.</p>
+<table>
+<tr><td><code>GET /json/stations/{uuid}</code></td><td>Station, now playing, stream details, status</td></tr>
+<tr><td><code>GET /json/stations/{uuid}/now</code></td><td>Now playing</td></tr>
+<tr><td><code>GET /json/stations/{uuid}/history?limit=50&amp;before=…&amp;all=true</code></td><td>Recently played (monitored stations)</td></tr>
+<tr><td><code>GET /json/stations/{uuid}/status</code></td><td>Online, uptime, recent checks</td></tr>
+<tr><td><code>GET /json/now?uuids=a,b,c</code></td><td>Now playing for many stations (cached data only)</td></tr>
+<tr><td><code>GET /json/stats</code></td><td>Service statistics</td></tr>
+</table>
+<p>Source and documentation: <a href="https://github.com/outcast1000/viboplr-radio-api">github.com/outcast1000/viboplr-radio-api</a></p>
+</body>
+</html>
