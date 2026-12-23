@@ -66,12 +66,12 @@ redirect. So nobody can use the service to reach internal addresses (SSRF).
 ### Abuse protection
 
 1. **Cloudflare:** caching (`Cache-Control: max-age=30/60` on responses) and one rate-limit rule.
-2. **App:** a token bucket per client IP, taken from `CF-Connecting-IP`.
+2. **App:** a token bucket per client IP. That's `CF-Connecting-IP` when NPM's `X-Real-IP`
+   is a Cloudflare address, otherwise `X-Real-IP` itself, so the header can't be forged.
    - 60 requests a minute.
    - After 10 rejections within 5 minutes, the IP is blocked for 15 minutes.
    - IPv6 clients are grouped per /64.
    - Memory is bounded at 200k tracked clients; idle ones are dropped after 10 minutes.
-3. **Origin:** only Cloudflare may reach NPM (see DEPLOY.md). Otherwise `CF-Connecting-IP` could be forged.
 
 ## 4. How a check works
 

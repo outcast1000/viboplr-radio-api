@@ -1,5 +1,8 @@
-# Runs behind Nginx Proxy Manager: no port is published on the host.
-# NPM forwards radio.viboplr.com to http://viboplr-radio-api:8080 over the shared network.
+# Deploy-time compose file for the VPS (~/viboplr-radio-api-deploy).
+# Joins the existing external `nginx-proxy-manager` network instead of publishing
+# a host port: NPM proxies radio.viboplr.com -> http://viboplr-radio-api:8080.
+# Because the proxy network is the only way in, NPM's X-Real-IP can be trusted;
+# CF-Connecting-IP is used only when X-Real-IP is a Cloudflare address.
 services:
   viboplr-radio-api:
     image: ghcr.io/outcast1000/viboplr-radio-api:latest
@@ -8,21 +11,21 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      RUST_LOG: "${RUST_LOG:-info}"
     volumes:
-      - radio-data:/data
+      - radio_data:/data
     networks:
-      - proxy
+      - nginx-proxy-manager
     mem_limit: 128m
     cpus: 0.5
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
 
-networks:
-  proxy:
-    external: true
-    # The Docker network NPM is on: `docker network ls`
-    name: ${NPM_NETWORK:-npm_default}
-
 volumes:
-  radio-data:
+  radio_data:
+
+networks:
+  nginx-proxy-manager:
+    external: true

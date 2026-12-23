@@ -10,11 +10,10 @@ profile → Packages → viboplr-radio-api → Package settings → Change visib
 
 ## 2. Container
 ```bash
-mkdir -p /opt/viboplr-radio-api && cd /opt/viboplr-radio-api
+mkdir -p ~/viboplr-radio-api-deploy && cd ~/viboplr-radio-api-deploy
 curl -O https://raw.githubusercontent.com/outcast1000/viboplr-radio-api/main/docker-compose.yml
 curl -o .env https://raw.githubusercontent.com/outcast1000/viboplr-radio-api/main/.env.example   # edit if needed
-docker network ls                       # find NPM's network, e.g. npm_default
-NPM_NETWORK=npm_default docker compose up -d
+docker compose up -d                    # joins the external nginx-proxy-manager network
 docker compose logs -f
 ```
 No port is published. NPM reaches the container by name over the shared network.
@@ -30,8 +29,8 @@ Update: `docker compose pull && docker compose up -d`.
 - Block common exploits: on
 - Websockets: off
 
-**SSL:** for Cloudflare "Full (strict)", use a Cloudflare Origin Certificate added as a custom
-certificate (or a Let's Encrypt DNS challenge with a Cloudflare API token).
+**SSL:** request a new Let's Encrypt certificate, as for the other viboplr hosts.
+Turn on Force SSL and HTTP/2.
 
 **Advanced (optional, a second rate limit in nginx):**
 1. Create `/data/nginx/custom/http_top.conf` in NPM's data volume:
@@ -44,11 +43,11 @@ certificate (or a Let's Encrypt DNS challenge with a Cloudflare API token).
    limit_req_status 429;
    ```
 
-**Only let Cloudflare reach the origin.** The app trusts the `CF-Connecting-IP` header, so a
-client that reaches NPM directly could fake its IP. Pick one:
-- **Firewall:** allow ports 80/443 only from [Cloudflare's IP ranges](https://www.cloudflare.com/ips/), e.g. with `ufw`, or
-- **NPM Access List:** "Allow" Cloudflare's ranges, "Deny all", attached to this proxy host, or
-- **Cloudflare Tunnel:** no open ports at all.
+**Forged client IPs.** Ports 80/443 are open to everyone, not only Cloudflare. The app
+handles that itself: it uses `CF-Connecting-IP` only when NPM's `X-Real-IP` (who actually
+connected) is in Cloudflare's ranges. Otherwise it limits by `X-Real-IP`. Restricting 80/443 to
+[Cloudflare's IP ranges](https://www.cloudflare.com/ips/) in the firewall is still a good idea,
+but it would affect every site on the server.
 
 ## 4. Cloudflare
 - **DNS:** `radio` record proxied (orange cloud). It already is.

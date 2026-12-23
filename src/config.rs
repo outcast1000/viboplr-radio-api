@@ -37,13 +37,23 @@ pub struct Config {
     pub ban_after_rejects: u32,
     pub ban_window: Duration,
     pub ban_duration: Duration,
-    /// Header carrying the real client IP (set by Cloudflare). Empty: use the TCP peer.
+    /// Header in which the reverse proxy (NPM) reports who connected to it.
+    /// Trusted because the container has no published port. Empty: use the TCP peer.
+    pub proxy_ip_header: String,
+    /// Header carrying the real client IP, set by Cloudflare. Empty: never used.
     pub client_ip_header: String,
+    /// `client_ip_header` is honoured only when the proxy saw one of these
+    /// addresses (Cloudflare's ranges by default), so it can't be forged by
+    /// connecting to the server directly.
+    pub client_ip_from: Vec<ipnet::IpNet>,
 
     pub batch_max: usize,
     pub history_days: u32,
     pub checks_days: u32,
 }
+
+/// https://www.cloudflare.com/ips/ (checked 2026-12-24).
+pub const CLOUDFLARE_RANGES: &str = "173.245.48.0/20,103.21.244.0/22,103.22.200.0/22,103.31.4.0/22,141.101.64.0/18,108.162.192.0/18,190.93.240.0/20,188.114.96.0/20,197.234.240.0/22,198.41.128.0/17,162.158.0.0/15,104.16.0.0/13,104.24.0.0/14,172.64.0.0/13,131.0.72.0/22,2400:cb00::/32,2606:4700::/32,2803:f800::/32,2405:b500::/32,2405:8100::/32,2a06:98c0::/29,2c0f:f248::/32";
 
 fn var<T: FromStr>(name: &str, default: T) -> T {
     match env::var(format!("RADIO_{name}")) {
@@ -94,8 +104,16 @@ impl Config {
             ban_after_rejects: var("BAN_AFTER_REJECTS", 10),
             ban_window: secs("BAN_WINDOW_S", 300),
             ban_duration: secs("BAN_DURATION_S", 900),
+            proxy_ip_header: var("PROXY_IP_HEADER", "x-real-ip".to_string()).to_ascii_lowercase(),
             client_ip_header: var("CLIENT_IP_HEADER", "cf-connecting-ip".to_string())
                 .to_ascii_lowercase(),
+            client_ip_from: var("CLIENT_IP_FROM", CLOUDFLARE_RANGES.to_string())
+                .split(',')
+                .filter_map(|s| {
+                    let s = s.trim();
+                    (!s.is_empty()).then(|| s.parse().map_err(|_| eprintln!("RADIO_CLIENT_IP_FROM: {s:?} is not a CIDR range")).ok()).flatten()
+                })
+                .collect(),
             batch_max: var("BATCH_MAX", 100),
             history_days: var("HISTORY_DAYS", 14),
             checks_days: var("CHECKS_DAYS", 7),

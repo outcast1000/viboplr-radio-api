@@ -91,22 +91,31 @@ async fn common_headers(req: Request, next: Next) -> Response {
     r
 }
 
-fn client_ip(st: &AppState, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
-    if !st.cfg.client_ip_header.is_empty() {
-        if let Some(ip) = headers
-            .get(st.cfg.client_ip_header.as_str())
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .and_then(|v| v.trim().parse().ok())
-        {
+fn header_ip(headers: &HeaderMap, name: &str) -> Option<IpAddr> {
+    if name.is_empty() {
+        return None;
+    }
+    headers.get(name)?.to_str().ok()?.split(',').next()?.trim().parse().ok()
+}
+
+/// The address to rate-limit: Cloudflare's `CF-Connecting-IP` when the request
+/// really came through Cloudflare, otherwise whoever connected to the proxy.
+pub fn client_ip(cfg: &crate::config::Config, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
+    let edge = header_ip(headers, &cfg.proxy_ip_header).unwrap_or(peer.ip());
+    let edge = match edge {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(edge),
+        v4 => v4,
+    };
+    if cfg.client_ip_from.iter().any(|n| n.contains(&edge)) {
+        if let Some(ip) = header_ip(headers, &cfg.client_ip_header) {
             return ip;
         }
     }
-    peer.ip()
+    edge
 }
 
 async fn rate_limit(State(st): State<Arc<AppState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, mut req: Request, next: Next) -> Response {
-    let ip = client_ip(&st, req.headers(), peer);
+    let ip = client_ip(&st.cfg, req.headers(), peer);
     match st.limiter.check(ip, Kind::Request) {
         Verdict::Allow => {
             req.extensions_mut().insert(ClientIp(ip));
@@ -378,3 +387,26 @@ async fn index() -> impl IntoResponse {
     )
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusts_cloudflare_header_only_from_cloudflare() {
+        let cfg = crate::config::Config::from_env();
+        let peer: SocketAddr = "172.18.0.2:5000".parse().unwrap(); // NPM container
+        let h = |real: &str, cf: &str| {
+            let mut m = HeaderMap::new();
+            m.insert("x-real-ip", real.parse().unwrap());
+            m.insert("cf-connecting-ip", cf.parse().unwrap());
+            m
+        };
+        // Through Cloudflare: the visitor's address.
+        assert_eq!(client_ip(&cfg, &h("172.70.1.1", "203.0.113.9"), peer), "203.0.113.9".parse::<IpAddr>().unwrap());
+        // Straight to the server with a forged header: the real connecting address.
+        assert_eq!(client_ip(&cfg, &h("198.51.100.7", "203.0.113.9"), peer), "198.51.100.7".parse::<IpAddr>().unwrap());
+        // No proxy header: the TCP peer.
+        assert_eq!(client_ip(&cfg, &HeaderMap::new(), peer), peer.ip());
+    }
+}
