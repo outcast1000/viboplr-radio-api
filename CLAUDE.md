@@ -24,8 +24,9 @@ Unit tests live in `#[cfg(test)] mod tests` at the bottom of `api.rs`, `icy.rs`,
 `ratelimit.rs`, `search.rs` and `metrics.rs`; the search tests run against an in-memory database
 (`Db::open(":memory:")`). There are no HTTP-level tests, and nothing needs network access.
 
-`tools/probe.mjs` is the Node script used for the original feasibility measurements. It is not
-part of the service.
+`tools/probe.mjs` (feasibility) and `tools/rcvbuf-spike/` (a separate Cargo project, issue #4)
+are measurement tools, not part of the service. Measure network behaviour on a real Linux host:
+Docker Desktop relays container TCP through a host proxy, which distorts the results.
 
 ## Configuration
 

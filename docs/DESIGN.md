@@ -44,11 +44,17 @@ The limit is bandwidth, not CPU, so **we can't watch all 70k stations all the ti
 Stations without titles, and talk stations, quickly settle in tier 2. Stations that are offline
 stay in tier 2 as well, since nothing changes.
 
-**Measured (2026-12-24, #3):** the container's network traffic is about **twice** the bytes
-the checker reads. Many stream servers send a burst of audio on connect, which arrives before
-we close the connection, and TCP/TLS add overhead. `/json/stats` reports both, and its monthly
-estimate uses the network figure. A smaller socket receive buffer for stream connections might
-reduce the burst; not tried yet.
+**Measured (2026-12-24, #3, #4):** a check costs far more on the wire than it reads. On the
+VPS, the 100 most-clicked stations averaged **~47 KB received per check against ~15 KB read**.
+Stream servers send a burst of audio on connect, and about a TCP window's worth more is in
+flight when we close. A **4 KB `SO_RCVBUF`** cut that to **~20 KB per check (−58%)**, with the
+same success rate and titles and a slightly slower p90 (+0.6 s). The full results are in
+[`tools/rcvbuf-spike`](../tools/rcvbuf-spike/README.md).
+
+That puts the table above too low by about 2.5×. As a rough extrapolation, ~2 checks/s at 47 KB
+is **~240 GB/month** today, and about **~105 GB/month** with a 4 KB buffer. `/json/stats`
+`bandwidth.network` shows the real figure. Setting the buffer means replacing `reqwest` for
+stream checks (#5).
 
 **Missed songs:** checks every 180 s miss songs shorter than about 3 min that fall between two
 checks. That's roughly 10–20% of songs on music stations. Lowering `RADIO_TIER1_INTERVAL_S`
@@ -186,7 +192,8 @@ confirms or that several clients report. This should not be in the MVP.
 - Station logo check, cover art lookups
 - ~~`tracks/search`~~ done: `/json/search/now` and `/json/search/plays` (FTS5, #2)
 - The Vibo Live Radio plugin uses the API for "Songs heard" and status
-- Shoutcast v1 (`ICY 200 OK` status line) support
+- Shoutcast v1 (`ICY 200 OK` status line) support; comes with #5, which parses responses itself
+- Small TCP receive buffer for stream checks (#5): about −58% stream traffic
 
 **v0.3+**
 - HLS metadata, inferred and community schedules, contributed titles, public daily dumps
