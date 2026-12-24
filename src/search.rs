@@ -141,6 +141,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lists_what_monitored_stations_play() {
+        let db = db();
+        sql(&db, DATA).await;
+        sql(&db, "UPDATE stations SET top_rank = 1, favicon = 'http://a/logo.png' WHERE uuid = 's1';
+                  UPDATE stations SET top_rank = 2 WHERE uuid = 's2';
+                  INSERT INTO stations (uuid, name, url, fetched_at) VALUES ('s3', 'Asked FM', 'http://c', 0);
+                  INSERT INTO now (uuid, raw, artist, title, is_song, since, checked_at) VALUES
+                    ('s3', 'Abba - SOS', 'Abba', 'SOS', 1, 1090, 1090)").await;
+        let uuids = |r: Vec<(crate::db::Station, crate::db::Found)>| r.into_iter().map(|(s, _)| s.uuid).collect::<Vec<_>>();
+        // Monitored only, newest song first, with the station.
+        let all = db.on_air(0).await.unwrap();
+        assert_eq!(all[1].0.favicon.as_deref(), Some("http://a/logo.png"));
+        assert_eq!(all[1].1.title.as_deref(), Some("One More Time"));
+        assert_eq!(uuids(all), ["s2", "s1"]);
+        // Stale checks and non-songs left out.
+        assert_eq!(uuids(db.on_air(1060).await.unwrap()), ["s1"]);
+        sql(&db, "UPDATE now SET is_song = 0 WHERE uuid = 's1'").await;
+        assert_eq!(uuids(db.on_air(1060).await.unwrap()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
     async fn indexes_an_existing_database() {
         let path = std::env::temp_dir().join(format!("radio-search-test-{}.sqlite", fastrand::u64(..)));
         {

@@ -33,6 +33,7 @@ JSON, no key, no account. Please send a descriptive `User-Agent`. Times are ISO 
 | GET | `/json/stations/{uuid}/history?limit=50&before=…&all=true` | Recently played, newest first. `all=true` also includes non-songs |
 | GET | `/json/stations/{uuid}/status` | Online, uptime, last 20 checks |
 | GET | `/json/now?uuids=a,b,c` | Now playing for up to 100 stations. Cached data only, never starts a check |
+| GET | `/json/onair` | Every song the monitored stations are playing now, newest first, with each station's name, logo, stream and tags |
 | GET | `/json/search/now?artist=…&title=…&q=…` | Stations playing a matching song now |
 | GET | `/json/search/plays?artist=…&title=…&q=…&since=…&before=…` | Matching songs from history, newest first |
 | GET | `/json/stats` | Service statistics: monitoring, bandwidth, CPU and memory |

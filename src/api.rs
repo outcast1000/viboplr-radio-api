@@ -27,6 +27,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/json/stations/{uuid}/history", get(history))
         .route("/json/stations/{uuid}/status", get(status))
         .route("/json/now", get(now_batch))
+        .route("/json/onair", get(on_air))
         .route("/json/search/now", get(search_now))
         .route("/json/search/plays", get(search_plays))
         .route("/json/stats", get(stats))
@@ -415,6 +416,26 @@ async fn search_now(State(st): State<Arc<AppState>>, Query(q): Query<SearchQuery
         .map(|f| json!({ "stationuuid": f.uuid, "name": f.name, "monitored": w.contains_key(&f.uuid), "now": found_now_json(f) }))
         .collect();
     ok(json!({ "seen_within_s": within, "stations": stations }), 30)
+}
+
+/// Everything the monitored stations are playing now (songs only), the most
+/// recently started first, with enough of each station to show and play it.
+async fn on_air(State(st): State<Arc<AppState>>) -> Response {
+    let within = 2 * st.cfg.tier2_interval.as_secs() as i64;
+    let found = match st.db.on_air(now_ts() - within).await {
+        Ok(f) => f,
+        Err(e) => return internal(e),
+    };
+    let stations: Vec<Value> = found
+        .iter()
+        .map(|(s, f)| {
+            let mut v = station_json(s);
+            v["url"] = json!(s.url);
+            v["now"] = found_now_json(f);
+            v
+        })
+        .collect();
+    ok(json!({ "seen_within_s": within, "stations": stations }), 60)
 }
 
 /// Matching plays from history (monitored stations), newest first.

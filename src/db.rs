@@ -436,6 +436,36 @@ impl Db {
         .await
     }
 
+    /// What the monitored stations are playing now: songs seen since
+    /// `seen_since`, the most recently started first, each with its station.
+    pub async fn on_air(&self, seen_since: i64) -> rusqlite::Result<Vec<(Station, Found)>> {
+        self.call(move |c| {
+            let cols = STATION_COLS.split(", ").map(|col| format!("s.{col}")).collect::<Vec<_>>().join(", ");
+            let mut st = c.prepare(&format!(
+                "SELECT {cols}, n.uuid, s.name, n.raw, n.artist, n.title, n.is_song, n.since, n.checked_at
+                 FROM stations s JOIN now n ON n.uuid = s.uuid
+                 WHERE s.top_rank IS NOT NULL AND n.is_song = 1 AND n.checked_at >= ?1
+                 ORDER BY n.since DESC"
+            ))?;
+            let rows = st.query_map([seen_since], |r| {
+                let station = station_row(r)?;
+                let f = Found {
+                    uuid: r.get(11)?,
+                    name: r.get(12)?,
+                    raw: r.get(13)?,
+                    artist: r.get(14)?,
+                    title: r.get(15)?,
+                    is_song: r.get(16)?,
+                    at: r.get(17)?,
+                    checked_at: r.get(18)?,
+                };
+                Ok((station, f))
+            })?;
+            rows.collect()
+        })
+        .await
+    }
+
     pub async fn last_checks(&self, uuid: String, limit: u32) -> rusqlite::Result<Vec<Check>> {
         self.call(move |c| {
             let mut st = c.prepare("SELECT at, ok, http_status, ttfb_ms, error FROM checks WHERE uuid = ?1 ORDER BY at DESC LIMIT ?2")?;
