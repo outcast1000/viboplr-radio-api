@@ -164,20 +164,125 @@ pub struct Cleaned {
 
 const NOT_SONGS: &[&str] = &["unknown", "advert", "advertisement", "commercial", "jingle", "station id", "news", "werbung", "publicité", "publicidad"];
 
+/// Top-level domains that mark a word as a web address (`walmradio.com`).
+/// A short list on purpose: a dot between letters also occurs in song titles
+/// ("St.Elmo's Fire").
+const TLDS: &[&str] = &[
+    "com", "net", "org", "info", "biz", "fm", "am", "radio", "online", "live", "music", "stream", "tv", "io", "me",
+    "eu", "uk", "de", "fr", "it", "es", "nl", "be", "at", "ch", "pl", "gr", "ru", "pt", "se", "no", "dk", "fi",
+    "cz", "hu", "ro", "us", "ca", "au", "br", "ar", "mx",
+];
+
+/// True when `needle` occurs in `hay` as whole words (not inside a longer word).
+fn contains_words(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    hay.match_indices(needle).any(|(i, _)| {
+        let before = hay[..i].chars().next_back();
+        let after = hay[i + needle.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
+/// True when `s` contains a URL or a bare domain such as `walmradio.com`.
+fn has_web_address(s: &str) -> bool {
+    let lower = s.to_lowercase();
+    if lower.contains("http://") || lower.contains("https://") || lower.contains("www.") {
+        return true;
+    }
+    lower.split(|c: char| c.is_whitespace() || "()[]{}<>|,;:!?\"'".contains(c)).any(|word| {
+        let word = word.trim_end_matches(['.', '/']);
+        let Some((host, tld)) = word.rsplit_once('.') else { return false };
+        let host = host.rsplit('.').next().unwrap_or(host);
+        host.chars().count() >= 2
+            && host.chars().all(|c| c.is_alphanumeric() || c == '-')
+            && TLDS.contains(&tld.split('/').next().unwrap_or(tld))
+    })
+}
+
+/// True when `s` is nothing but a web address: `walmradio.com`, `(www.radio.fm)`.
+fn is_web_address(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty() && !s.contains(char::is_whitespace) && has_web_address(s)
+}
+
+const SEPARATORS: [&str; 5] = [" - ", " – ", " — ", " ~ ", " | "];
+
+/// Removes the web addresses a station adds around a song: a `(…)` or `[…]`
+/// group that contains one, and a ` - ` / ` | ` part that is only one.
+/// "Sm3na.com - Umm Kulthum - Sertul7b (www.sm3na.com)" becomes
+/// "Umm Kulthum - Sertul7b". A sentence that mentions one
+/// ("Classic Vinyl on walmradio.com") is left alone.
+fn strip_web_addresses(raw: &str) -> String {
+    // Bracketed groups.
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find(['(', '[']) {
+        let close = if rest[open..].starts_with('(') { ')' } else { ']' };
+        let Some(len) = rest[open..].find(close) else { break };
+        let group = &rest[open + 1..open + len];
+        out.push_str(&rest[..open]);
+        if !has_web_address(group) {
+            out.push_str(&rest[open..=open + len]);
+        }
+        rest = &rest[open + len + 1..];
+    }
+    out.push_str(rest);
+
+    // Parts between separators.
+    let mut parts: Vec<(&str, &str)> = Vec::new();
+    let (mut sep, mut rest) = ("", out.as_str());
+    loop {
+        match SEPARATORS.iter().filter_map(|s| rest.find(s).map(|i| (i, *s))).min() {
+            Some((i, next)) => {
+                parts.push((sep, &rest[..i]));
+                sep = next;
+                rest = &rest[i + next.len()..];
+            }
+            None => {
+                parts.push((sep, rest));
+                break;
+            }
+        }
+    }
+    let kept: Vec<_> = parts.into_iter().filter(|(_, p)| !is_web_address(p)).collect();
+    let mut s = String::new();
+    for (i, (sep, p)) in kept.iter().enumerate() {
+        if i > 0 {
+            s.push_str(sep);
+        }
+        s.push_str(p.trim());
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Splits `Artist - Title` and decides whether this is a song or something else
-/// (the station's name, an ad, an id, a URL...).
+/// (the station's name, an ad, an id, a URL...). `names` are the station's
+/// name and its `icy-name`.
 pub fn clean(raw: &str, names: &[&str]) -> Cleaned {
     let raw = raw.trim();
-    let lower = raw.to_lowercase();
     let not_song = |title: Option<String>| Cleaned { artist: None, title, is_song: false };
 
     if raw.is_empty() {
         return not_song(None);
     }
-    if lower.contains("http://") || lower.contains("https://") || lower.contains("www.") && !lower.contains(" - ") {
+    // Web addresses around a song are decoration; a title that still mentions
+    // one is the station talking about itself.
+    let mut song = strip_web_addresses(raw);
+    if song.is_empty() || has_web_address(&song) {
         return not_song(Some(raw.to_string()));
     }
-    if raw.chars().all(|c| !c.is_alphabetic()) {
+    // "Eska ROCK: Artist - Title": the station's name as a label.
+    for n in names {
+        let n = n.trim();
+        if n.chars().count() >= 4 && song.len() > n.len() + 1 && song.is_char_boundary(n.len()) && song[..n.len()].eq_ignore_ascii_case(n) && song[n.len()..].starts_with(':') {
+            song = song[n.len() + 1..].trim().to_string();
+        }
+    }
+    let song = song.as_str();
+    let lower = song.to_lowercase();
+    if song.chars().all(|c| !c.is_alphabetic()) {
         return not_song(Some(raw.to_string()));
     }
     if NOT_SONGS.iter().any(|w| lower == *w || lower.starts_with(&format!("{w} "))) {
@@ -185,11 +290,19 @@ pub fn clean(raw: &str, names: &[&str]) -> Cleaned {
     }
     for n in names {
         let n = n.trim().to_lowercase();
-        if n.chars().count() >= 4 && (lower == n || lower.starts_with(&format!("{n} -")) || lower.contains(&n) && !lower.contains(" - ")) {
+        if n.chars().count() < 4 {
+            continue;
+        }
+        // A name of two or more words ("Radio Armisa") is specific enough to
+        // reject any title that contains it. A one-word name ("Sunshine") may
+        // be part of a real song, so only reject the title when it is the name,
+        // starts with it, or is a plain message that mentions it.
+        let multi_word = n.split_whitespace().count() >= 2;
+        if lower == n || lower.starts_with(&format!("{n} -")) || multi_word && contains_words(&lower, &n) || contains_words(&lower, &n) && !lower.contains(" - ") {
             return not_song(Some(raw.to_string()));
         }
     }
-    let split = [" - ", " – ", " — ", " ~ "].iter().find_map(|sep| raw.split_once(sep));
+    let split = SEPARATORS[..4].iter().find_map(|sep| song.split_once(sep));
     let Some((a, t)) = split else {
         return not_song(Some(raw.to_string()));
     };
@@ -239,5 +352,75 @@ mod tests {
         assert!(!clean("Advert - Buy now", &names).is_song);
         assert!(!clean("", &names).is_song);
         assert!(clean("Pendulum – Propane Nightmares", &names).is_song);
+    }
+
+    fn song(raw: &str, names: &[&str]) -> (String, String) {
+        let c = clean(raw, names);
+        assert!(c.is_song, "{raw:?} should be a song");
+        (c.artist.unwrap(), c.title.unwrap())
+    }
+
+    fn not_song(raw: &str, names: &[&str]) {
+        let c = clean(raw, names);
+        assert!(!c.is_song, "{raw:?} should not be a song, got {:?} / {:?}", c.artist, c.title);
+        assert_eq!(c.title.as_deref(), Some(raw.trim()), "a non-song keeps its raw text");
+    }
+
+    #[test]
+    fn station_name_anywhere_is_not_a_song() {
+        // Seen on radio.viboplr.com, 2026-12-24 (issue #1).
+        not_song("Tony DJ - Sei sintonizzato su Radio Armisa!", &["Radio Armisa", "Radio Armisa"]);
+        not_song("Radio Armisa - Intro", &["Radio Armisa", ""]);
+        not_song("You are listening to RADIO ARMISA", &["Radio Armisa", ""]);
+        not_song("Jingle - Europe 1", &["Europe 1", ""]);
+    }
+
+    #[test]
+    fn web_addresses_are_not_songs() {
+        // Seen on radio.viboplr.com, 2026-12-24 (issue #1).
+        not_song("Song of India by Enoch Light & The Light Brigade - Classic Vinyl on walmradio.com", &["Classic Vinyl HD", ""]);
+        not_song("walmradio.com", &[]);
+        not_song("Listen on myradio.fm/app", &[]);
+        not_song("Best hits - radio.co.uk", &[]);
+        not_song("Tracklist: https://dancewave.online/", &[]);
+        not_song("radiovanya.ru", &[]);
+        not_song("Mix by audio-joiner.com", &[]);
+        not_song("www.example.org", &[]);
+    }
+
+    #[test]
+    fn appended_web_address_keeps_the_song() {
+        assert_eq!(song("Faith Hill - Breathe (www.radio.com)", &[]), ("Faith Hill".into(), "Breathe".into()));
+        assert_eq!(song("Faith Hill - Breathe [radio.fm]", &[]), ("Faith Hill".into(), "Breathe".into()));
+        assert_eq!(song("Faith Hill - Breathe | myradio.net", &[]), ("Faith Hill".into(), "Breathe".into()));
+        assert_eq!(song("Faith Hill - Breathe - https://myradio.net", &[]), ("Faith Hill".into(), "Breathe".into()));
+        // Seen on radio.viboplr.com, 2026-12-24: songs with the site's name in them.
+        assert_eq!(song("Alka Yagnik - Gaanalive.com - Der Se Hua (Female Version) - Gaanalive.com", &[]), ("Alka Yagnik".into(), "Der Se Hua (Female Version)".into()));
+        assert_eq!(song("Sm3na.com - Umm Kulthum -  Sertul7b", &[]), ("Umm Kulthum".into(), "Sertul7b".into()));
+        assert_eq!(song("Varoius (PaglaSongs.Com) - Holi Dance 2023 NonStop(PaglaSongs)", &[]), ("Varoius".into(), "Holi Dance 2023 NonStop(PaglaSongs)".into()));
+    }
+
+    #[test]
+    fn station_name_as_a_label_is_removed() {
+        let (a, t) = song("Eska ROCK: Męskie Granie Orkiestra 2016 ft. Organek & Dawid Podsiadło - Wataha", &["ESKA ROCK", ""]);
+        assert_eq!(a, "Męskie Granie Orkiestra 2016 ft. Organek & Dawid Podsiadło");
+        assert_eq!(t, "Wataha");
+    }
+
+    #[test]
+    fn real_songs_still_pass() {
+        // One-word station names that are also words in real songs.
+        assert_eq!(song("KC & The Sunshine Band - Get Down Tonight", &["Sunshine", ""]).0, "KC & The Sunshine Band");
+        song("Madonna - Holiday", &["Holiday", ""]);
+        // Whole words only: "Radio Armisa" is not inside "Radio Armisanto".
+        song("Radio Armisanto - Tutti Frutti", &["Radio Armisa", ""]);
+        // Dots that are not web addresses.
+        song("John Parr - St.Elmo's Fire (Man in Motion)", &[]);
+        song("Dr. Dre - Still D.R.E.", &[]);
+        assert_eq!(song("-M- - Je dis aime", &[]).0, "-M-");
+        song("M.I.A. - Paper Planes", &[]);
+        song("Robbie Williams - Mr.Bojangles", &[]);
+        song("Faith Hill - Where Are You Christmas [Request #173]", &["Christmas Hits Radio NL", ""]);
+        song("Moloko, Boris Dlugosch, Michael Lange - Sing It Back (Boris Musical Mix) (Edit)", &["Radio Armisa", ""]);
     }
 }
