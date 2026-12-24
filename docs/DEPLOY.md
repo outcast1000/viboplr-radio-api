@@ -1,5 +1,14 @@
 # Deploying to the VPS (radio.viboplr.com)
 
+**Live since 2026-12-24.** Server folder `~/viboplr-radio-api-deploy` (compose file, `.env`,
+`update.sh`). The domain was set up with the
+[vps-deploy skill](https://github.com/outcast1000/agent-skill-vps-deploy) (`vps.sh domain`):
+Cloudflare A record → VPS, Let's Encrypt certificate and NPM proxy host. The record was then
+switched to **proxied**.
+
+To update after CI has built a new image: `ssh` to the server, then `~/viboplr-radio-api-deploy/update.sh`.
+It pulls anonymously, because the server's saved ghcr.io login belongs to other deploys and may be expired.
+
 Cloudflare (proxied DNS) → Nginx Proxy Manager → `viboplr-radio-api` container.
 
 ## 1. Image

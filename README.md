@@ -11,7 +11,7 @@ Radio Browser knows *which* stations exist. This service watches *what they are 
 Stations are identified by their Radio Browser **`stationuuid`**, so any Radio Browser client can
 use this data without mapping anything.
 
-Hosted at **https://radio.viboplr.com**. A single Rust binary (~9 MB, ~20 MB RAM) with SQLite.
+Live at **https://radio.viboplr.com**. A single Rust binary (~9 MB, ~20 MB RAM) with SQLite.
 
 ## What is monitored
 
