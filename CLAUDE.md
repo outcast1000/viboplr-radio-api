@@ -1,0 +1,91 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+A single Rust binary (axum + tokio + reqwest/rustls + rusqlite with bundled SQLite) serving
+**radio.viboplr.com**. It complements Radio Browser: it reports what stations are playing right
+now, their history, their status and stream details. Stations are always keyed by Radio Browser's
+`stationuuid`. Public API and limits: `README.md`. Measurements, decisions and roadmap:
+`docs/DESIGN.md`. Deployment: `docs/DEPLOY.md`.
+
+## Commands
+
+```bash
+cargo run --release                 # http://localhost:8080, DB at ./data/radio.sqlite
+cargo test --locked                 # what CI runs
+cargo test cleans_titles             # one test (or group) by name substring
+cargo test icy::                   # one module's tests
+RUST_LOG=debug cargo run            # logs every check (uuid, title, error)
+```
+
+Unit tests live in `#[cfg(test)] mod tests` at the bottom of `api.rs`, `icy.rs`, `net.rs` and
+`ratelimit.rs`. There are no integration tests, and nothing here needs network access.
+
+`tools/probe.mjs` is the Node script used for the original feasibility measurements. It is not
+part of the service.
+
+## Configuration
+
+Every setting is an env var `RADIO_<NAME>`, read once in `config.rs` (`Config::from_env`). A value
+that does not parse falls back to the default with a warning. `.env.example` documents the main
+ones. Some exist only in `config.rs`: `RADIO_BIND`, `RADIO_DB_PATH`, `RADIO_USER_AGENT`,
+`RADIO_RB_SERVERS`, `RADIO_MAX_READ_BYTES`, `RADIO_ALLOW_PRIVATE_NETWORKS`,
+`RADIO_STATION_INFO_TTL_S`, `RADIO_BATCH_MAX`. To add a setting, add the field to `Config` and
+read it in `from_env`. If operators will want it, document it in `.env.example` too.
+
+## Architecture
+
+`main.rs` builds one shared `Arc<AppState>` (config, `Db`, Radio Browser client, stream HTTP
+client, `Limiter`, the `watched` map, stats). It then spawns these background tasks: refreshing
+the top list (daily), the scheduler, hourly retention pruning, and limiter cleanup. Finally it
+serves the axum router.
+
+**Two ways a station gets checked**, both through `main.rs::check_station` (probe → clean →
+`db.save_check`):
+
+1. **Monitored** (`scheduler.rs`): the Radio Browser top N live in the in-memory `watched` map.
+   A 1 s tick launches the stations that are due, limited by a semaphore (`CHECK_CONCURRENCY`).
+   A station is tier 1 when its title changed within `TIER2_AFTER_S`, and tier 2 otherwise. The
+   tier only sets the next interval. Only monitored checks pass `record_play = true`, so only
+   they write `plays` (history).
+2. **On demand** (`api.rs::resolve`): for any other uuid. The steps are: check the uuid's format;
+   look in the negative cache of uuids Radio Browser did not know (`AppState::unknown`, 1 h);
+   serve a cached result under `ONDEMAND_CACHE_S`; take a single-flight lock per uuid
+   (`AppState::inflight_lock`); take tokens from the per-IP and global budgets. Without a token
+   the request gets the last known result (`stale`) or a 503. Station details come from Radio
+   Browser `byuuid`, cached for `STATION_INFO_TTL_S`. The response's `source` field
+   (`monitor`/`cache`/`live`/`stale`/`unavailable`) is part of the public API.
+
+Modules:
+- `icy.rs`: `probe` does one GET with `Icy-MetaData: 1`, reads at most `MAX_READ_BYTES`, parses
+  `StreamTitle` and the `icy-*` headers. `clean` splits "Artist - Title" and decides `is_song`
+  (station name, URLs, digits and the blocklist are not songs).
+- `net.rs`: SSRF protection. Stream URLs come from Radio Browser, never from clients. They are
+  checked against private, loopback and link-local ranges at DNS resolution and on every
+  redirect. Keep that true for any new outbound fetch of a third-party URL.
+- `ratelimit.rs`: per-IP token buckets (IPv6 grouped per /64), temporary bans after repeated
+  rejections, and the on-demand budgets. Memory is bounded.
+- `api.rs`: routes, the `rate_limit` middleware, `client_ip`, and `Cache-Control` headers
+  (Cloudflare caches on them). `client_ip` trusts `CF-Connecting-IP` only when the proxy's
+  `X-Real-IP` falls in `CLIENT_IP_FROM` (Cloudflare's ranges by default). The landing page is
+  `src/index.html`, compiled in with `include_str!`.
+- `db.rs`: one `rusqlite::Connection` behind a `Mutex`. Every query runs in `spawn_blocking`
+  through `Db::call`. Follow that pattern; never touch the connection from async code directly.
+  The schema is the `SCHEMA` constant (WAL, `CREATE TABLE IF NOT EXISTS`). There are no
+  migrations, so a change to an existing table needs explicit handling for databases already in
+  production.
+- `rb.rs`: Radio Browser client. It tries the servers in `RB_SERVERS` in turn.
+
+## Build and deploy
+
+- `rustls` uses the `ring` provider, installed explicitly in `main`, to avoid aws-lc build
+  dependencies. Keep `reqwest` on `rustls-no-provider`.
+- The Dockerfile builds a static musl binary on `rust:1-alpine` and runs it as a non-root user
+  with `/data` as a volume.
+- CI (`.github/workflows/ci.yml`) runs `cargo test --locked`. On a push to `main` it then pushes
+  `ghcr.io/outcast1000/viboplr-radio-api:latest`; a `vX.Y.Z` tag also pushes a semver tag.
+- Production: `docker-compose.yml` is the compose file used on the VPS. It publishes no port and
+  joins the external `nginx-proxy-manager` network. After CI has built the image, run
+  `~/viboplr-radio-api-deploy/update.sh` on the server (it pulls anonymously on purpose).
