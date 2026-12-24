@@ -349,13 +349,11 @@ impl Db {
                                is_song = excluded.is_song, since = excluded.since, checked_at = excluded.checked_at",
                             params![uuid, probe.title, cl.artist, cl.title, cl.is_song, now],
                         )?;
-                        if record_play {
-                            if let Some(raw) = &probe.title {
-                                tx.execute(
-                                    "INSERT INTO plays (uuid, started_at, raw, artist, title, is_song) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                                    params![uuid, now, raw, cl.artist, cl.title, cl.is_song],
-                                )?;
-                            }
+                        if record_play && let Some(raw) = &probe.title {
+                            tx.execute(
+                                "INSERT INTO plays (uuid, started_at, raw, artist, title, is_song) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![uuid, now, raw, cl.artist, cl.title, cl.is_song],
+                            )?;
                         }
                     }
                 }

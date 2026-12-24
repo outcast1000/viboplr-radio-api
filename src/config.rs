@@ -65,6 +65,16 @@ fn var<T: FromStr>(name: &str, default: T) -> T {
     }
 }
 
+/// A header name. Unlike other settings, an empty value is kept: it turns
+/// the header off (`RADIO_PROXY_IP_HEADER=` means "use the TCP peer").
+fn header_var(name: &str, default: &str) -> String {
+    header_setting(env::var(format!("RADIO_{name}")).ok(), default)
+}
+
+fn header_setting(value: Option<String>, default: &str) -> String {
+    value.unwrap_or_else(|| default.to_string()).trim().to_ascii_lowercase()
+}
+
 fn secs(name: &str, default: u64) -> Duration {
     Duration::from_secs(var(name, default))
 }
@@ -104,9 +114,8 @@ impl Config {
             ban_after_rejects: var("BAN_AFTER_REJECTS", 10),
             ban_window: secs("BAN_WINDOW_S", 300),
             ban_duration: secs("BAN_DURATION_S", 900),
-            proxy_ip_header: var("PROXY_IP_HEADER", "x-real-ip".to_string()).to_ascii_lowercase(),
-            client_ip_header: var("CLIENT_IP_HEADER", "cf-connecting-ip".to_string())
-                .to_ascii_lowercase(),
+            proxy_ip_header: header_var("PROXY_IP_HEADER", "x-real-ip"),
+            client_ip_header: header_var("CLIENT_IP_HEADER", "cf-connecting-ip"),
             client_ip_from: var("CLIENT_IP_FROM", CLOUDFLARE_RANGES.to_string())
                 .split(',')
                 .filter_map(|s| {
@@ -118,5 +127,18 @@ impl Config {
             history_days: var("HISTORY_DAYS", 14),
             checks_days: var("CHECKS_DAYS", 7),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_header_setting_turns_the_header_off() {
+        assert_eq!(header_setting(None, "x-real-ip"), "x-real-ip");
+        assert_eq!(header_setting(Some("".into()), "x-real-ip"), "");
+        assert_eq!(header_setting(Some("  ".into()), "x-real-ip"), "");
+        assert_eq!(header_setting(Some(" X-Forwarded-For ".into()), "x-real-ip"), "x-forwarded-for");
     }
 }

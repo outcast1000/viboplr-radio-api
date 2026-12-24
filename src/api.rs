@@ -112,10 +112,10 @@ pub fn client_ip(cfg: &crate::config::Config, headers: &HeaderMap, peer: SocketA
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(edge),
         v4 => v4,
     };
-    if cfg.client_ip_from.iter().any(|n| n.contains(&edge)) {
-        if let Some(ip) = header_ip(headers, &cfg.client_ip_header) {
-            return ip;
-        }
+    if cfg.client_ip_from.iter().any(|n| n.contains(&edge))
+        && let Some(ip) = header_ip(headers, &cfg.client_ip_header)
+    {
+        return ip;
     }
     edge
 }
@@ -538,5 +538,11 @@ mod tests {
         assert_eq!(client_ip(&cfg, &h("198.51.100.7", "203.0.113.9"), peer), "198.51.100.7".parse::<IpAddr>().unwrap());
         // No proxy header: the TCP peer.
         assert_eq!(client_ip(&cfg, &HeaderMap::new(), peer), peer.ip());
+        // Proxy header turned off (RADIO_PROXY_IP_HEADER=): the TCP peer, even if the header is sent.
+        let direct = crate::config::Config { proxy_ip_header: String::new(), ..crate::config::Config::from_env() };
+        assert_eq!(client_ip(&direct, &h("198.51.100.7", "203.0.113.9"), peer), peer.ip());
+        // ...and Cloudflare's header still counts only when the peer is Cloudflare.
+        let cf_peer: SocketAddr = "172.70.1.1:443".parse().unwrap();
+        assert_eq!(client_ip(&direct, &h("198.51.100.7", "203.0.113.9"), cf_peer), "203.0.113.9".parse::<IpAddr>().unwrap());
     }
 }
