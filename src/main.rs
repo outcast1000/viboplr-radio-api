@@ -2,6 +2,7 @@ mod api;
 mod config;
 mod db;
 mod icy;
+mod metrics;
 mod net;
 mod ratelimit;
 mod rb;
@@ -29,6 +30,12 @@ pub struct Stats {
     pub live_checks: AtomicU64,
     pub live_denied: AtomicU64,
     pub rate_limited: AtomicU64,
+    /// Bytes received from radio streams (scheduled and live checks).
+    pub stream_bytes: metrics::Meter,
+    /// Bytes of API response bodies sent to clients (before Cloudflare).
+    pub response_bytes: metrics::Meter,
+    pub cpu: metrics::CpuSampler,
+    pub net: metrics::NetSampler,
 }
 
 pub struct AppState {
@@ -86,7 +93,8 @@ pub async fn check_station(st: &AppState, uuid: &str, name: &str, url: &str, rec
         let icy_name = probe.info.as_ref().and_then(|i| i.icy_name.clone()).unwrap_or_default();
         icy::clean(raw, &[name, &icy_name])
     });
-    tracing::debug!(uuid, ok = probe.ok, title = ?probe.title, err = ?probe.error, "checked");
+    tracing::debug!(uuid, ok = probe.ok, title = ?probe.title, err = ?probe.error, bytes = probe.bytes, "checked");
+    st.stats.stream_bytes.add(probe.bytes, now_ts());
     match st.db.save_check(uuid.to_string(), probe, cleaned, record_play, now_ts()).await {
         Ok(changed) => changed,
         Err(e) => {
@@ -171,6 +179,8 @@ async fn main() {
             loop {
                 every.tick().await;
                 st.limiter.cleanup();
+                st.stats.cpu.sample();
+                st.stats.net.sample(now_ts());
             }
         });
     }

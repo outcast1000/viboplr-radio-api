@@ -73,6 +73,18 @@ curl -s https://radio.viboplr.com/health
 curl -s https://radio.viboplr.com/json/stats | jq
 ```
 `/json/stats` shows how many stations are in tier 1 and tier 2, checks in the last hour, and clients blocked.
+It also shows resource use:
+```bash
+curl -s https://radio.viboplr.com/json/stats | jq '{bandwidth, process}'
+```
+- `bandwidth.network`: the container's interfaces, received and sent, in total and over the last
+  hour. That's the real traffic. `estimated_gb_per_month` is based on it once a minute of samples
+  exists (`estimate_from: "network"`).
+- `bandwidth.streams` / `radio_browser` / `responses`: what the service itself read or sent, per
+  source. Streams count only what was read, so they come to about half of `network`: stream
+  servers send a burst of audio on connect that arrives before the connection is closed.
+- `process`: CPU seconds and % of one CPU (last minute and average), resident memory, the
+  container's CPU and memory limits, and the database size. Linux only; `null` elsewhere.
 
 ## Resources
 ~20 MB RAM (limit 128 MB), negligible CPU, ~100 GB/month of traffic, a few hundred MB of disk.

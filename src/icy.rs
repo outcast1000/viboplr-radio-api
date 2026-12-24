@@ -1,6 +1,7 @@
 //! One check of a stream: connect, read the headers and the first ICY metadata
 //! block, disconnect. Also turns raw `StreamTitle`s into artist / title.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use reqwest::header::HeaderMap;
@@ -32,11 +33,14 @@ pub struct Probe {
     pub info: Option<StreamInfo>,
     /// Raw `StreamTitle`, `None` when the stream sends none or it is empty.
     pub title: Option<String>,
+    /// Bytes received: response headers and body, without TLS overhead.
+    /// Counted on failures and timeouts too.
+    pub bytes: u64,
 }
 
 impl Probe {
     fn fail(err: impl Into<String>, http_status: Option<u16>, ttfb_ms: Option<u32>) -> Self {
-        Probe { ok: false, http_status, ttfb_ms, error: Some(err.into()), info: None, title: None }
+        Probe { ok: false, http_status, ttfb_ms, error: Some(err.into()), info: None, title: None, bytes: 0 }
     }
 }
 
@@ -46,13 +50,16 @@ pub async fn probe(client: &reqwest::Client, url: &str, timeout: Duration, max_r
         Ok(_) => return Probe::fail("address not allowed", None, None),
         Err(_) => return Probe::fail("invalid url", None, None),
     };
-    match tokio::time::timeout(timeout, probe_inner(client, parsed, max_read)).await {
+    let received = AtomicU64::new(0);
+    let mut p = match tokio::time::timeout(timeout, probe_inner(client, parsed, max_read, &received)).await {
         Ok(p) => p,
         Err(_) => Probe::fail("timeout", None, None),
-    }
+    };
+    p.bytes = received.load(Ordering::Relaxed);
+    p
 }
 
-async fn probe_inner(client: &reqwest::Client, url: Url, max_read: usize) -> Probe {
+async fn probe_inner(client: &reqwest::Client, url: Url, max_read: usize, received: &AtomicU64) -> Probe {
     let is_hls = url.path().to_ascii_lowercase().ends_with(".m3u8");
     let start = Instant::now();
     let resp = match client.get(url).header("Icy-MetaData", "1").send().await {
@@ -60,6 +67,9 @@ async fn probe_inner(client: &reqwest::Client, url: Url, max_read: usize) -> Pro
         Err(e) => return Probe::fail(short_error(&e), None, None),
     };
     let ttfb = Some(start.elapsed().as_millis().min(u32::MAX as u128) as u32);
+    // Status line and headers, roughly as sent.
+    let head = 20 + resp.headers().iter().map(|(k, v)| k.as_str().len() + v.len() + 4).sum::<usize>();
+    received.fetch_add(head as u64, Ordering::Relaxed);
     let status = resp.status().as_u16();
     if !resp.status().is_success() {
         return Probe::fail(format!("http {status}"), Some(status), ttfb);
@@ -68,14 +78,14 @@ async fn probe_inner(client: &reqwest::Client, url: Url, max_read: usize) -> Pro
     let ctype = info.content_type.clone().unwrap_or_default().to_ascii_lowercase();
     if is_hls || ctype.contains("mpegurl") {
         info.kind = "hls".into();
-        return Probe { ok: true, http_status: Some(status), ttfb_ms: ttfb, error: None, info: Some(info), title: None };
+        return Probe { ok: true, http_status: Some(status), ttfb_ms: ttfb, error: None, info: Some(info), title: None, bytes: 0 };
     }
     if ctype.starts_with("text/html") {
         return Probe::fail("not an audio stream", Some(status), ttfb);
     }
     let Some(metaint) = info.metaint.filter(|m| *m > 0 && (*m as usize) < max_read) else {
         info.kind = "no-icy".into();
-        return Probe { ok: true, http_status: Some(status), ttfb_ms: ttfb, error: None, info: Some(info), title: None };
+        return Probe { ok: true, http_status: Some(status), ttfb_ms: ttfb, error: None, info: Some(info), title: None, bytes: 0 };
     };
     info.kind = "icy".into();
     let metaint = metaint as usize;
@@ -87,14 +97,17 @@ async fn probe_inner(client: &reqwest::Client, url: Url, max_read: usize) -> Pro
             let len = buf[metaint] as usize * 16;
             if buf.len() >= metaint + 1 + len {
                 let title = parse_stream_title(&decode(&buf[metaint + 1..metaint + 1 + len]));
-                return Probe { ok: true, http_status: Some(status), ttfb_ms: ttfb, error: None, info: Some(info), title };
+                return Probe { ok: true, http_status: Some(status), ttfb_ms: ttfb, error: None, info: Some(info), title, bytes: 0 };
             }
         }
         if buf.len() > max_read {
             return Probe::fail("metadata not found", Some(status), ttfb);
         }
         match resp.chunk().await {
-            Ok(Some(c)) => buf.extend_from_slice(&c),
+            Ok(Some(c)) => {
+                received.fetch_add(c.len() as u64, Ordering::Relaxed);
+                buf.extend_from_slice(&c);
+            }
             Ok(None) => return Probe::fail("stream ended", Some(status), ttfb),
             Err(e) => return Probe::fail(short_error(&e), Some(status), ttfb),
         }

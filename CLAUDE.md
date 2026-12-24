@@ -21,7 +21,7 @@ RUST_LOG=debug cargo run            # logs every check (uuid, title, error)
 ```
 
 Unit tests live in `#[cfg(test)] mod tests` at the bottom of `api.rs`, `icy.rs`, `net.rs`,
-`ratelimit.rs` and `search.rs`; the search tests run against an in-memory database
+`ratelimit.rs`, `search.rs` and `metrics.rs`; the search tests run against an in-memory database
 (`Db::open(":memory:")`). There are no HTTP-level tests, and nothing needs network access.
 
 `tools/probe.mjs` is the Node script used for the original feasibility measurements. It is not
@@ -82,6 +82,11 @@ Modules:
   triggers in `SCHEMA`, and `Db::open` builds them once for databases created before search
   existed. History search orders by rowid (`plays.id` follows time), not `started_at`, so it
   can stop at `limit`; keep plays insert-only and in time order.
+- `metrics.rs`: resource use for `/json/stats`. `Meter` counts bytes (total plus a rolling hour
+  in one-minute buckets) for streams, Radio Browser and API responses. CPU, memory and network
+  come from `/proc/self/*`, and limits from cgroup v2 `/sys/fs/cgroup`. These are Linux only, so
+  they're `null` when running on macOS; check them in Docker. The 60 s maintenance task in
+  `main.rs` samples CPU and network.
 - `rb.rs`: Radio Browser client. It tries the servers in `RB_SERVERS` in turn.
 
 ## Build and deploy

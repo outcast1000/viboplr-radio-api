@@ -2,6 +2,8 @@
 
 use serde::Deserialize;
 
+use crate::metrics::Meter;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RbStation {
     pub stationuuid: String,
@@ -25,15 +27,16 @@ impl RbStation {
     }
 }
 
-#[derive(Clone)]
 pub struct Rb {
     client: reqwest::Client,
     servers: Vec<String>,
+    /// Bytes received from Radio Browser (response bodies).
+    pub bytes: Meter,
 }
 
 impl Rb {
     pub fn new(client: reqwest::Client, servers: Vec<String>) -> Self {
-        Rb { client, servers }
+        Rb { client, servers, bytes: Meter::default() }
     }
 
     async fn get(&self, path: &str) -> Result<Vec<RbStation>, String> {
@@ -44,8 +47,14 @@ impl Rb {
         for i in 0..n {
             let base = &self.servers[(off + i) % n];
             match self.client.get(format!("{base}{path}")).send().await {
-                Ok(r) if r.status().is_success() => match r.json::<Vec<RbStation>>().await {
-                    Ok(v) => return Ok(v),
+                Ok(r) if r.status().is_success() => match r.bytes().await {
+                    Ok(body) => {
+                        self.bytes.add(body.len() as u64, crate::now_ts());
+                        match serde_json::from_slice::<Vec<RbStation>>(&body) {
+                            Ok(v) => return Ok(v),
+                            Err(e) => last = format!("{base}: {e}"),
+                        }
+                    }
                     Err(e) => last = format!("{base}: {e}"),
                 },
                 Ok(r) => last = format!("{base}: http {}", r.status()),

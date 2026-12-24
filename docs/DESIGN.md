@@ -44,6 +44,12 @@ The limit is bandwidth, not CPU, so **we can't watch all 70k stations all the ti
 Stations without titles, and talk stations, quickly settle in tier 2. Stations that are offline
 stay in tier 2 as well, since nothing changes.
 
+**Measured (2026-12-24, #3):** the container's network traffic is about **twice** the bytes
+the checker reads. Many stream servers send a burst of audio on connect, which arrives before
+we close the connection, and TCP/TLS add overhead. `/json/stats` reports both, and its monthly
+estimate uses the network figure. A smaller socket receive buffer for stream connections might
+reduce the burst; not tried yet.
+
 **Missed songs:** checks every 180 s miss songs shorter than about 3 min that fall between two
 checks. That's roughly 10–20% of songs on music stations. Lowering `RADIO_TIER1_INTERVAL_S`
 to 120 cuts this to ~5% for ~50% more traffic.

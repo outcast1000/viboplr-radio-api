@@ -36,7 +36,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/health", get(|| async { "ok" }))
         .merge(api)
         .fallback(|| async { err(StatusCode::NOT_FOUND, "not found", None) })
-        .layer(middleware::from_fn(common_headers))
+        .layer(middleware::from_fn_with_state(st.clone(), common_headers))
         .with_state(st)
 }
 
@@ -85,8 +85,12 @@ fn station_json(s: &Station) -> Value {
     })
 }
 
-async fn common_headers(req: Request, next: Next) -> Response {
+async fn common_headers(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let mut r = next.run(req).await;
+    // Our responses are built whole, so their size is known.
+    if let Some(n) = axum::body::HttpBody::size_hint(r.body()).exact() {
+        st.stats.response_bytes.add(n, now_ts());
+    }
     let h = r.headers_mut();
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
@@ -451,9 +455,47 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
     };
     let (ips, banned) = st.limiter.tracked();
     let s = &st.stats;
+    let uptime = st.started.elapsed().as_secs();
+    let meters = [("streams", &s.stream_bytes), ("radio_browser", &st.rb.bytes), ("responses", &s.response_bytes)];
+    let round = |v: f64, d: i32| (v * 10f64.powi(d)).round() / 10f64.powi(d);
+    let mut bandwidth = serde_json::Map::new();
+    // What the service itself counted, per source: payload only.
+    for (name, m) in meters {
+        bandwidth.insert(name.into(), json!({ "total_bytes": m.total(), "last_hour_bytes": m.last_hour(t) }));
+    }
+    // The network interfaces (in a container: this service's traffic), which
+    // also include protocol overhead and audio a stream sent before we closed
+    // it. They give the estimate when available.
+    let net = crate::metrics::net_bytes();
+    let net_hour = s.net.last_hour(t);
+    bandwidth.insert("network".into(), match (net, net_hour) {
+        (Some((rx, tx)), Some((hrx, htx, secs))) => json!({
+            "rx_bytes": rx, "tx_bytes": tx, "last_hour_rx_bytes": hrx, "last_hour_tx_bytes": htx, "last_hour_covers_s": secs,
+        }),
+        _ => Value::Null,
+    });
+    let (hour_bytes, secs, source) = match net_hour {
+        Some((rx, tx, secs)) if secs >= 60 => (rx + tx, secs, "network"),
+        // Right after a start, "last hour" covers only the time since then.
+        _ => (meters.iter().map(|(_, m)| m.last_hour(t)).sum(), uptime.clamp(60, 3600) as i64, "counters"),
+    };
+    let rate = hour_bytes as f64 / secs as f64;
+    bandwidth.insert("last_hour_mbit_s".into(), json!(round(rate * 8.0 / 1e6, 3)));
+    bandwidth.insert("estimated_gb_per_month".into(), json!(round(rate * 86_400.0 * 30.0 / 1e9, 1)));
+    bandwidth.insert("estimate_from".into(), json!(source));
+    let cpu = crate::metrics::cpu_seconds();
+    let process = json!({
+        "cpu_seconds": cpu.map(|c| round(c, 2)),
+        "cpu_percent_1m": s.cpu.percent().map(|p| round(p, 2)),
+        "cpu_percent_avg": cpu.map(|c| round(c / uptime.max(1) as f64 * 100.0, 2)),
+        "cpu_limit": crate::metrics::cpu_limit(),
+        "rss_bytes": crate::metrics::rss_bytes(),
+        "memory_limit_bytes": crate::metrics::memory_limit_bytes(),
+        "db_bytes": crate::metrics::db_bytes(&st.cfg.db_path),
+    });
     ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "uptime_s": st.started.elapsed().as_secs(),
+        "uptime_s": uptime,
         "monitored": tier1 + tier2, "tier1": tier1, "tier2": tier2,
         "tier1_interval_s": st.cfg.tier1_interval.as_secs(), "tier2_interval_s": st.cfg.tier2_interval.as_secs(),
         "tier2_after_s": st.cfg.tier2_after.as_secs(), "ondemand_cache_s": st.cfg.ondemand_cache.as_secs(),
@@ -463,6 +505,8 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
         "live_denied": s.live_denied.load(Ordering::Relaxed),
         "rate_limited": s.rate_limited.load(Ordering::Relaxed),
         "clients_tracked": ips, "clients_blocked": banned,
+        "bandwidth": bandwidth,
+        "process": process,
     }), 60)
 }
 

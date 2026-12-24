@@ -35,7 +35,7 @@ JSON, no key, no account. Please send a descriptive `User-Agent`. Times are ISO 
 | GET | `/json/now?uuids=a,b,c` | Now playing for up to 100 stations. Cached data only, never starts a check |
 | GET | `/json/search/now?artist=…&title=…&q=…` | Stations playing a matching song now |
 | GET | `/json/search/plays?artist=…&title=…&q=…&since=…&before=…` | Matching songs from history, newest first |
-| GET | `/json/stats` | Service statistics |
+| GET | `/json/stats` | Service statistics: monitoring, bandwidth, CPU and memory |
 | GET | `/health` | `ok` |
 
 The `now_source` / `source` field says where an answer came from:
