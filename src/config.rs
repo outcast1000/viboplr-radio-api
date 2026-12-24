@@ -124,7 +124,7 @@ impl Config {
                 })
                 .collect(),
             batch_max: var("BATCH_MAX", 100),
-            history_days: var("HISTORY_DAYS", 14),
+            history_days: var("HISTORY_DAYS", 7),
             checks_days: var("CHECKS_DAYS", 7),
         }
     }

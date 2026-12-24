@@ -4,7 +4,7 @@ A free, open service that **complements [Radio Browser](https://www.radio-browse
 Radio Browser knows *which* stations exist. This service watches *what they are doing*:
 
 - **Now playing**, split into artist / title, with ads, IDs and station names filtered out
-- **History**: what a station played, kept for 14 days
+- **History**: what a station played, kept for 7 days
 - **Status**: online/offline, HTTP status, time to first byte, uptime over 24 h and 7 days
 - **Stream details**: what the stream reports about itself (`icy-name`, genre, description, bitrate, server)
 
@@ -66,7 +66,7 @@ Find stations by what they are playing, or have played:
 - `/json/search/now` covers monitored stations, plus other stations someone asked about
   recently. A title counts as "now" if it was seen within `seen_within_s` (two tier 2
   intervals, 20 min). It never starts a check.
-- `/json/search/plays` searches the history of monitored stations (14 days). Page back with
+- `/json/search/plays` searches the history of monitored stations (7 days). Page back with
   `before`, and limit the period with `since` (ISO 8601 or unix seconds).
 - Songs only by default; `all=true` includes non-songs. `limit` is 50 by default and 100 at most.
 - Every result includes the station's `stationuuid` and `name`.

@@ -162,7 +162,10 @@ Clients ─────►│ HTTP API (axum, rate limit, cache hdrs)│
   common word stops after `limit` matches: ~15–40 ms on 2M synthetic plays, against
   200–400 ms when sorting by `started_at`
 
-Storage at 500 stations: ~500 × 12 plays/h × 24 × 14 ≈ 2M play rows plus ~1.2M checks ≈ 300–400 MB.
+Storage at 500 stations, measured on 2026-12-24 from the live database: ~3,350 plays/h at ~207 B
+(plus ~55–80 B of search index) and ~6,800 checks/h at ~126 B. History was cut from 14 to 7 days
+to keep the database small: ~560k plays (~150 MB with the index) and ~1.15M checks (~145 MB) make
+**~300–350 MB** at full retention, reached after 7 days. With 14 days it would be ~450–550 MB.
 
 ### Being a good citizen
 - `User-Agent: ViboplrRadioAPI/<version> (+https://radio.viboplr.com)`
