@@ -53,8 +53,9 @@ same success rate and titles and a slightly slower p90 (+0.6 s). The full result
 
 That puts the table above too low by about 2.5×. As a rough extrapolation, ~2 checks/s at 47 KB
 is **~240 GB/month** today, and about **~105 GB/month** with a 4 KB buffer. `/json/stats`
-`bandwidth.network` shows the real figure. Setting the buffer means replacing `reqwest` for
-stream checks (#5).
+`bandwidth.network` shows the real figure. Stream checks now use their own HTTP client
+(`src/stream.rs`) with a 4 KB buffer, `RADIO_STREAM_RECV_BUFFER` (#5). Production before that
+change: 57.9 KB received per check against 15.9 KB read, over all 500 monitored stations.
 
 **Missed songs:** checks every 180 s miss songs shorter than about 3 min that fall between two
 checks. That's roughly 10–20% of songs on music stations. Lowering `RADIO_TIER1_INTERVAL_S`
@@ -92,6 +93,9 @@ redirect. So nobody can use the service to reach internal addresses (SSRF).
 (`icy-name`, `icy-genre`, `icy-description`, `icy-url`, `icy-br`, `icy-sr`, `content-type`,
 `server`), skip `metaint` bytes, parse `StreamTitle='…';`, disconnect.
 `.pls`/`.m3u` were already resolved by Radio Browser (`url_resolved`); we follow up to 5 redirects.
+The connection uses a small TCP receive buffer (4 KB, set before connecting), which limits the
+burst a server can send before we close (§3). `ICY 200 OK` (Shoutcast v1) and chunked bodies are
+accepted.
 
 ### 4.2 Server status (later: cheaper, detected automatically)
 When the `server` header says `Icecast 2.x`, try `{origin}/status-json.xsl` once. If it works
@@ -195,8 +199,9 @@ confirms or that several clients report. This should not be in the MVP.
 - Station logo check, cover art lookups
 - ~~`tracks/search`~~ done: `/json/search/now` and `/json/search/plays` (FTS5, #2)
 - The Vibo Live Radio plugin uses the API for "Songs heard" and status
-- Shoutcast v1 (`ICY 200 OK` status line) support; comes with #5, which parses responses itself
-- Small TCP receive buffer for stream checks (#5): about −58% stream traffic
+- ~~Shoutcast v1 (`ICY 200 OK` status line) support~~ done with #5
+- ~~Small TCP receive buffer for stream checks~~ done (#5): about −58% stream traffic in the spike
+- Read a second metadata block when the first is empty (radiojar sends empty ones at random)
 
 **v0.3+**
 - HLS metadata, inferred and community schedules, contributed titles, public daily dumps

@@ -20,9 +20,10 @@ cargo test icy::                   # one module's tests
 RUST_LOG=debug cargo run            # logs every check (uuid, title, error)
 ```
 
-Unit tests live in `#[cfg(test)] mod tests` at the bottom of `api.rs`, `icy.rs`, `net.rs`,
-`ratelimit.rs`, `search.rs` and `metrics.rs`; the search tests run against an in-memory database
-(`Db::open(":memory:")`). There are no HTTP-level tests, and nothing needs network access.
+Unit tests live in `#[cfg(test)] mod tests` at the bottom of most modules. The search tests run
+against an in-memory database (`Db::open(":memory:")`), and the `stream.rs` tests run probes
+against a local TCP server: ICY, Shoutcast v1, chunked, redirects and refused private addresses.
+Nothing needs network access.
 
 `tools/probe.mjs` (feasibility) and `tools/rcvbuf-spike/` (a separate Cargo project, issue #4)
 are measurement tools, not part of the service. Measure network behaviour on a real Linux host:
@@ -61,12 +62,18 @@ serves the axum router.
    (`monitor`/`cache`/`live`/`stale`/`unavailable`) is part of the public API.
 
 Modules:
-- `icy.rs`: `probe` does one GET with `Icy-MetaData: 1`, reads at most `MAX_READ_BYTES`, parses
+- `stream.rs`: the HTTP/1.1 client for stream checks: tokio `TcpSocket` + `tokio-rustls`
+  (platform verifier) + `httparse`. It exists to set `SO_RCVBUF` before connecting
+  (`RADIO_STREAM_RECV_BUFFER`, default 4 KB), which `reqwest` can't do; that cut traffic per
+  check by ~58% (issue #4). It handles redirects, `ICY 200 OK` and chunked bodies. It checks
+  every hop's URL with `net::url_allowed` and every resolved address with `net::is_public_ip`;
+  keep both. `reqwest` is used only for Radio Browser (`net::api_client`).
+- `icy.rs`: `probe` does one GET through `stream.rs`, reads at most `MAX_READ_BYTES`, parses
   `StreamTitle` and the `icy-*` headers. `clean` splits "Artist - Title" and decides `is_song`
   (station name, URLs, digits and the blocklist are not songs).
-- `net.rs`: SSRF protection. Stream URLs come from Radio Browser, never from clients. They are
-  checked against private, loopback and link-local ranges at DNS resolution and on every
-  redirect. Keep that true for any new outbound fetch of a third-party URL.
+- `net.rs`: SSRF checks (`url_allowed`, `is_public_ip`). Stream URLs come from Radio Browser,
+  never from clients. Any new outbound fetch of a third-party URL must check every resolved
+  address and every redirect the same way.
 - `ratelimit.rs`: per-IP token buckets (IPv6 grouped per /64), temporary bans after repeated
   rejections, and the on-demand budgets. Memory is bounded.
 - `api.rs`: routes, the `rate_limit` middleware, `client_ip`, and `Cache-Control` headers

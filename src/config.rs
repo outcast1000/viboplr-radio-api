@@ -25,6 +25,8 @@ pub struct Config {
     pub check_timeout: Duration,
     pub max_read_bytes: usize,
     pub allow_private_networks: bool,
+    /// SO_RCVBUF for stream checks in bytes; 0 = system default.
+    pub stream_recv_buffer: u32,
 
     /// How long an on-demand result is served from cache.
     pub ondemand_cache: Duration,
@@ -106,6 +108,7 @@ impl Config {
             check_timeout: secs("CHECK_TIMEOUT_S", 10),
             max_read_bytes: var("MAX_READ_BYTES", 131_072),
             allow_private_networks: var("ALLOW_PRIVATE_NETWORKS", false),
+            stream_recv_buffer: var("STREAM_RECV_BUFFER", 4096),
             ondemand_cache: secs("ONDEMAND_CACHE_S", 180),
             ondemand_global_per_min: var("ONDEMAND_GLOBAL_PER_MIN", 30),
             ondemand_per_ip_per_min: var("ONDEMAND_PER_IP_PER_MIN", 5),

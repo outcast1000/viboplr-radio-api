@@ -9,6 +9,7 @@ use serde::Serialize;
 use url::Url;
 
 use crate::net::url_allowed;
+use crate::stream::StreamClient;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct StreamInfo {
@@ -33,7 +34,7 @@ pub struct Probe {
     pub info: Option<StreamInfo>,
     /// Raw `StreamTitle`, `None` when the stream sends none or it is empty.
     pub title: Option<String>,
-    /// Bytes received: response headers and body, without TLS overhead.
+    /// Bytes read: response heads (redirects included) and body, after TLS.
     /// Counted on failures and timeouts too.
     pub bytes: u64,
 }
@@ -44,7 +45,7 @@ impl Probe {
     }
 }
 
-pub async fn probe(client: &reqwest::Client, url: &str, timeout: Duration, max_read: usize, allow_private: bool) -> Probe {
+pub async fn probe(client: &StreamClient, url: &str, timeout: Duration, max_read: usize, allow_private: bool) -> Probe {
     let parsed = match Url::parse(url) {
         Ok(u) if url_allowed(&u, allow_private) => u,
         Ok(_) => return Probe::fail("address not allowed", None, None),
@@ -59,22 +60,19 @@ pub async fn probe(client: &reqwest::Client, url: &str, timeout: Duration, max_r
     p
 }
 
-async fn probe_inner(client: &reqwest::Client, url: Url, max_read: usize, received: &AtomicU64) -> Probe {
+async fn probe_inner(client: &StreamClient, url: Url, max_read: usize, received: &AtomicU64) -> Probe {
     let is_hls = url.path().to_ascii_lowercase().ends_with(".m3u8");
     let start = Instant::now();
-    let resp = match client.get(url).header("Icy-MetaData", "1").send().await {
+    let mut resp = match client.get(url, received).await {
         Ok(r) => r,
-        Err(e) => return Probe::fail(short_error(&e), None, None),
+        Err(e) => return Probe::fail(e.short(), None, None),
     };
     let ttfb = Some(start.elapsed().as_millis().min(u32::MAX as u128) as u32);
-    // Status line and headers, roughly as sent.
-    let head = 20 + resp.headers().iter().map(|(k, v)| k.as_str().len() + v.len() + 4).sum::<usize>();
-    received.fetch_add(head as u64, Ordering::Relaxed);
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
+    let status = resp.status;
+    if !(200..300).contains(&status) {
         return Probe::fail(format!("http {status}"), Some(status), ttfb);
     }
-    let mut info = stream_info(resp.headers());
+    let mut info = stream_info(&resp.headers);
     let ctype = info.content_type.clone().unwrap_or_default().to_ascii_lowercase();
     if is_hls || ctype.contains("mpegurl") {
         info.kind = "hls".into();
@@ -90,7 +88,6 @@ async fn probe_inner(client: &reqwest::Client, url: Url, max_read: usize, receiv
     info.kind = "icy".into();
     let metaint = metaint as usize;
 
-    let mut resp = resp;
     let mut buf: Vec<u8> = Vec::with_capacity(metaint + 1024);
     loop {
         if buf.len() > metaint {
@@ -103,27 +100,11 @@ async fn probe_inner(client: &reqwest::Client, url: Url, max_read: usize, receiv
         if buf.len() > max_read {
             return Probe::fail("metadata not found", Some(status), ttfb);
         }
-        match resp.chunk().await {
-            Ok(Some(c)) => {
-                received.fetch_add(c.len() as u64, Ordering::Relaxed);
-                buf.extend_from_slice(&c);
-            }
+        match resp.chunk(received).await {
+            Ok(Some(c)) => buf.extend_from_slice(&c),
             Ok(None) => return Probe::fail("stream ended", Some(status), ttfb),
-            Err(e) => return Probe::fail(short_error(&e), Some(status), ttfb),
+            Err(e) => return Probe::fail(e.short(), Some(status), ttfb),
         }
-    }
-}
-
-fn short_error(e: &reqwest::Error) -> String {
-    if e.is_timeout() {
-        "timeout".into()
-    } else if e.is_connect() {
-        "connect failed".into()
-    } else if e.is_redirect() {
-        "redirect refused".into()
-    } else {
-        // reqwest errors can be long chains; keep the top line.
-        e.to_string().chars().take(120).collect()
     }
 }
 

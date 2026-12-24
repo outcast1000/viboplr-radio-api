@@ -1,12 +1,10 @@
-//! HTTP clients. The stream client refuses to connect to private, loopback or
-//! otherwise non-public addresses, so a station URL can never be used to reach
-//! the VPS itself or its internal network (SSRF).
+//! Address checks for stream URLs (SSRF protection, used by `stream.rs`) and
+//! the Radio Browser API client. A station URL must never reach the VPS
+//! itself or its internal network: only public addresses are allowed.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::{Host, Url};
 
 use crate::config::Config;
@@ -46,7 +44,8 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         || o[0] >= 240)
 }
 
-/// URL check for hosts written as IP literals (the resolver is not consulted for those).
+/// URL check: scheme, `localhost`, and hosts written as IP literals. Resolved
+/// addresses are checked separately with `is_public_ip`.
 pub fn url_allowed(url: &Url, allow_private: bool) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
         return false;
@@ -60,44 +59,6 @@ pub fn url_allowed(url: &Url, allow_private: bool) -> bool {
         Some(Host::Domain(d)) => !d.eq_ignore_ascii_case("localhost") && !d.ends_with(".localhost"),
         None => false,
     }
-}
-
-struct PublicOnlyResolver;
-
-impl Resolve for PublicOnlyResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        Box::pin(async move {
-            let host = name.as_str().to_string();
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .filter(|a| is_public_ip(a.ip()))
-                .collect();
-            if addrs.is_empty() {
-                return Err(format!("{host} has no public address").into());
-            }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
-}
-
-pub fn stream_client(cfg: &Config) -> reqwest::Client {
-    let allow_private = cfg.allow_private_networks;
-    let mut b = reqwest::Client::builder()
-        .user_agent(&cfg.user_agent)
-        .connect_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 5 {
-                attempt.error("too many redirects")
-            } else if !url_allowed(attempt.url(), allow_private) {
-                attempt.error("redirect to a non-public address")
-            } else {
-                attempt.follow()
-            }
-        }));
-    if !allow_private {
-        b = b.dns_resolver(Arc::new(PublicOnlyResolver));
-    }
-    b.build().expect("stream client")
 }
 
 pub fn api_client(cfg: &Config) -> reqwest::Client {

@@ -8,6 +8,7 @@ mod ratelimit;
 mod rb;
 mod scheduler;
 mod search;
+mod stream;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -42,7 +43,7 @@ pub struct AppState {
     pub cfg: Config,
     pub db: Db,
     pub rb: Rb,
-    pub streams: reqwest::Client,
+    pub streams: stream::StreamClient,
     pub limiter: Limiter,
     pub watched: RwLock<HashMap<String, Watched>>,
     pub stats: Stats,
@@ -132,7 +133,7 @@ async fn main() {
 
     let st = Arc::new(AppState {
         rb: Rb::new(net::api_client(&cfg), cfg.rb_servers.clone()),
-        streams: net::stream_client(&cfg),
+        streams: stream::StreamClient::new(&cfg),
         limiter: Limiter::new(cfg.rate_per_ip_per_min, cfg.ondemand_per_ip_per_min, cfg.ondemand_global_per_min, cfg.ban_after_rejects, cfg.ban_window, cfg.ban_duration),
         watched: RwLock::new(HashMap::new()),
         stats: Stats::default(),
