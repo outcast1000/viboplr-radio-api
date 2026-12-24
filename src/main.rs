@@ -6,6 +6,7 @@ mod net;
 mod ratelimit;
 mod rb;
 mod scheduler;
+mod search;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

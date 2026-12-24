@@ -33,6 +33,8 @@ JSON, no key, no account. Please send a descriptive `User-Agent`. Times are ISO 
 | GET | `/json/stations/{uuid}/history?limit=50&before=…&all=true` | Recently played, newest first. `all=true` also includes non-songs |
 | GET | `/json/stations/{uuid}/status` | Online, uptime, last 20 checks |
 | GET | `/json/now?uuids=a,b,c` | Now playing for up to 100 stations. Cached data only, never starts a check |
+| GET | `/json/search/now?artist=…&title=…&q=…` | Stations playing a matching song now |
+| GET | `/json/search/plays?artist=…&title=…&q=…&since=…&before=…` | Matching songs from history, newest first |
 | GET | `/json/stats` | Service statistics |
 | GET | `/health` | `ok` |
 
@@ -52,6 +54,28 @@ GET /json/stations/b1201e74-2979-44d8-866e-02f74347a8d0/now
  "now":{"raw":"Indeep - Last Night a D.J. Saved My Life","artist":"Indeep",
         "title":"Last Night a D.J. Saved My Life","is_song":true,
         "since":"2026-12-23T20:21:54Z","checked_at":"2026-12-23T20:22:25Z"}}
+```
+
+### Search
+
+Find stations by what they are playing, or have played:
+
+- `artist` and `title` search those fields, and `q` searches both. Give at least one of them.
+  Every word must match. Case and accents are ignored, and the last word may be the start of a word:
+  `title=propa` finds "Propane Nightmares".
+- `/json/search/now` covers monitored stations, plus other stations someone asked about
+  recently. A title counts as "now" if it was seen within `seen_within_s` (two tier 2
+  intervals, 20 min). It never starts a check.
+- `/json/search/plays` searches the history of monitored stations (14 days). Page back with
+  `before`, and limit the period with `since` (ISO 8601 or unix seconds).
+- Songs only by default; `all=true` includes non-songs. `limit` is 50 by default and 100 at most.
+- Every result includes the station's `stationuuid` and `name`.
+
+```json
+GET /json/search/now?artist=olivia%20dean
+{"seen_within_s":1200,"stations":[{"stationuuid":"960c37c6-…","name":"Cadena 100","monitored":true,
+ "now":{"raw":"Olivia Dean - So easy (to fall in love)","artist":"Olivia Dean","title":"So easy (to fall in love)",
+        "is_song":true,"since":"2026-12-24T01:03:41Z","checked_at":"2026-12-24T01:04:21Z"}}]}
 ```
 
 ### Limits

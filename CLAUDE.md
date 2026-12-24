@@ -20,8 +20,9 @@ cargo test icy::                   # one module's tests
 RUST_LOG=debug cargo run            # logs every check (uuid, title, error)
 ```
 
-Unit tests live in `#[cfg(test)] mod tests` at the bottom of `api.rs`, `icy.rs`, `net.rs` and
-`ratelimit.rs`. There are no integration tests, and nothing here needs network access.
+Unit tests live in `#[cfg(test)] mod tests` at the bottom of `api.rs`, `icy.rs`, `net.rs`,
+`ratelimit.rs` and `search.rs`; the search tests run against an in-memory database
+(`Db::open(":memory:")`). There are no HTTP-level tests, and nothing needs network access.
 
 `tools/probe.mjs` is the Node script used for the original feasibility measurements. It is not
 part of the service.
@@ -76,6 +77,11 @@ Modules:
   The schema is the `SCHEMA` constant (WAL, `CREATE TABLE IF NOT EXISTS`). There are no
   migrations, so a change to an existing table needs explicit handling for databases already in
   production.
+- `search.rs`: turns `artist`/`title`/`q` into an FTS5 query from words only, so client input
+  never reaches SQLite as FTS5 syntax. The `plays_fts` and `now_fts` indexes are kept in sync by
+  triggers in `SCHEMA`, and `Db::open` builds them once for databases created before search
+  existed. History search orders by rowid (`plays.id` follows time), not `started_at`, so it
+  can stop at `limit`; keep plays insert-only and in time order.
 - `rb.rs`: Radio Browser client. It tries the servers in `RB_SERVERS` in turn.
 
 ## Build and deploy

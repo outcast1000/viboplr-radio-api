@@ -65,6 +65,34 @@ CREATE TABLE IF NOT EXISTS checks (
 );
 CREATE INDEX IF NOT EXISTS checks_station ON checks(uuid, at DESC);
 CREATE INDEX IF NOT EXISTS checks_at ON checks(at);
+
+-- Full-text search over artist and title, ignoring case and accents.
+-- History: an index over `plays`, kept in sync by triggers (rows are only
+-- inserted and deleted, never updated).
+CREATE VIRTUAL TABLE IF NOT EXISTS plays_fts USING fts5(
+    artist, title, content = 'plays', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS plays_fts_insert AFTER INSERT ON plays BEGIN
+    INSERT INTO plays_fts (rowid, artist, title) VALUES (new.id, new.artist, new.title);
+END;
+CREATE TRIGGER IF NOT EXISTS plays_fts_delete AFTER DELETE ON plays BEGIN
+    INSERT INTO plays_fts (plays_fts, rowid, artist, title) VALUES ('delete', old.id, old.artist, old.title);
+END;
+-- Now playing: one row per station, keyed by uuid (`now` has no stable
+-- integer key to share).
+CREATE VIRTUAL TABLE IF NOT EXISTS now_fts USING fts5(
+    uuid UNINDEXED, artist, title, tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS now_fts_insert AFTER INSERT ON now BEGIN
+    INSERT INTO now_fts (uuid, artist, title) VALUES (new.uuid, new.artist, new.title);
+END;
+CREATE TRIGGER IF NOT EXISTS now_fts_update AFTER UPDATE OF artist, title ON now BEGIN
+    DELETE FROM now_fts WHERE uuid = old.uuid;
+    INSERT INTO now_fts (uuid, artist, title) VALUES (new.uuid, new.artist, new.title);
+END;
+CREATE TRIGGER IF NOT EXISTS now_fts_delete AFTER DELETE ON now BEGIN
+    DELETE FROM now_fts WHERE uuid = old.uuid;
+END;
 "#;
 
 #[derive(Debug, Clone, Serialize)]
@@ -99,6 +127,34 @@ pub struct Play {
     pub artist: Option<String>,
     pub title: Option<String>,
     pub is_song: bool,
+}
+
+/// A search result: a play or a now playing row, with its station.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub uuid: String,
+    pub name: Option<String>,
+    pub raw: Option<String>,
+    pub artist: Option<String>,
+    pub title: Option<String>,
+    pub is_song: bool,
+    /// `plays.started_at` or `now.since`.
+    pub at: i64,
+    /// `now.checked_at`; 0 for plays.
+    pub checked_at: i64,
+}
+
+fn found_row(r: &rusqlite::Row) -> rusqlite::Result<Found> {
+    Ok(Found {
+        uuid: r.get(0)?,
+        name: r.get(1)?,
+        raw: r.get(2)?,
+        artist: r.get(3)?,
+        title: r.get(4)?,
+        is_song: r.get(5)?,
+        at: r.get(6)?,
+        checked_at: r.get(7)?,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,7 +222,17 @@ impl Db {
         }
         let c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
+        let has_search: bool = c
+            .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'plays_fts')", [], |r| r.get(0))?;
         c.execute_batch(SCHEMA)?;
+        if !has_search {
+            // A database from before search existed: index what it already holds.
+            c.execute_batch(
+                "INSERT INTO plays_fts (plays_fts) VALUES ('rebuild');
+                 DELETE FROM now_fts;
+                 INSERT INTO now_fts (uuid, artist, title) SELECT uuid, artist, title FROM now;",
+            )?;
+        }
         Ok(Db(Arc::new(Mutex::new(c))))
     }
 
@@ -310,6 +376,63 @@ impl Db {
             let rows = st.query_map(params![uuid, before.unwrap_or(i64::MAX), songs_only, limit], |r| {
                 Ok(Play { started_at: r.get(0)?, raw: r.get(1)?, artist: r.get(2)?, title: r.get(3)?, is_song: r.get(4)? })
             })?;
+            rows.collect()
+        })
+        .await
+    }
+
+    /// Plays matching an FTS5 query (see `search::fts_query`), newest first.
+    /// `before` and `since` bound `started_at` (exclusive and inclusive).
+    ///
+    /// Plays are inserted in time order, so `id` follows `started_at`. Ordering
+    /// and bounding by the index's rowid lets FTS5 walk the matches newest
+    /// first and stop at `limit`; sorting by `started_at` would read every
+    /// match first (hundreds of ms for a common word in 2M plays).
+    pub async fn search_plays(&self, query: String, before: Option<i64>, since: Option<i64>, songs_only: bool, limit: u32) -> rusqlite::Result<Vec<Found>> {
+        self.call(move |c| {
+            // The first play at or after a time: an id bound for it.
+            let first_id_at = |t: i64| -> rusqlite::Result<i64> {
+                c.query_row(
+                    "SELECT COALESCE((SELECT id FROM plays WHERE started_at >= ?1 ORDER BY started_at LIMIT 1), (SELECT COALESCE(MAX(id), 0) + 1 FROM plays))",
+                    [t],
+                    |r| r.get(0),
+                )
+            };
+            let max_id = match before {
+                Some(t) => first_id_at(t)?,
+                None => i64::MAX,
+            };
+            let min_id = match since {
+                Some(t) => first_id_at(t)?,
+                None => 0,
+            };
+            let mut st = c.prepare(
+                "SELECT p.uuid, s.name, p.raw, p.artist, p.title, p.is_song, p.started_at, 0
+                 FROM plays_fts JOIN plays p ON p.id = plays_fts.rowid LEFT JOIN stations s ON s.uuid = p.uuid
+                 WHERE plays_fts MATCH ?1 AND plays_fts.rowid < ?2 AND plays_fts.rowid >= ?3
+                   AND p.started_at < ?4 AND p.started_at >= ?5 AND (?6 = 0 OR p.is_song = 1)
+                 ORDER BY plays_fts.rowid DESC LIMIT ?7",
+            )?;
+            let rows = st.query_map(
+                params![query, max_id, min_id, before.unwrap_or(i64::MAX), since.unwrap_or(0), songs_only, limit],
+                found_row,
+            )?;
+            rows.collect()
+        })
+        .await
+    }
+
+    /// Stations whose now playing matches an FTS5 query and was seen at or
+    /// after `seen_since`, most recently started first.
+    pub async fn search_now(&self, query: String, seen_since: i64, songs_only: bool, limit: u32) -> rusqlite::Result<Vec<Found>> {
+        self.call(move |c| {
+            let mut st = c.prepare(
+                "SELECT n.uuid, s.name, n.raw, n.artist, n.title, n.is_song, n.since, n.checked_at
+                 FROM now_fts JOIN now n ON n.uuid = now_fts.uuid LEFT JOIN stations s ON s.uuid = n.uuid
+                 WHERE now_fts MATCH ?1 AND n.checked_at >= ?2 AND (?3 = 0 OR n.is_song = 1)
+                 ORDER BY n.since DESC LIMIT ?4",
+            )?;
+            let rows = st.query_map(params![query, seen_since, songs_only, limit], found_row)?;
             rows.collect()
         })
         .await

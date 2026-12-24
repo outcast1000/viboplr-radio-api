@@ -145,6 +145,10 @@ Clients ─────►│ HTTP API (axum, rate limit, cache hdrs)│
 - `now(uuid PK, raw, artist, title, is_song, since, checked_at)`
 - `plays(uuid, started_at, raw, artist, title, is_song)`: monitored stations only, kept `HISTORY_DAYS`
 - `checks(uuid, at, ok, http_status, ttfb_ms, error)`: kept `CHECKS_DAYS`
+- `plays_fts`, `now_fts`: FTS5 indexes over artist and title (`unicode61`, accents removed),
+  kept in sync by triggers. History search orders by `plays.id`, which follows time, so a
+  common word stops after `limit` matches: ~15–40 ms on 2M synthetic plays, against
+  200–400 ms when sorting by `started_at`
 
 Storage at 500 stations: ~500 × 12 plays/h × 24 × 14 ≈ 2M play rows plus ~1.2M checks ≈ 300–400 MB.
 
@@ -174,7 +178,8 @@ confirms or that several clients report. This should not be in the MVP.
 **v0.2**
 - Icecast/Shoutcast status endpoints, which make one request per server
 - Station logo check, cover art lookups
-- `tracks/search`; the Vibo Live Radio plugin uses the API for "Songs heard" and status
+- ~~`tracks/search`~~ done: `/json/search/now` and `/json/search/plays` (FTS5, #2)
+- The Vibo Live Radio plugin uses the API for "Songs heard" and status
 - Shoutcast v1 (`ICY 200 OK` status line) support
 
 **v0.3+**

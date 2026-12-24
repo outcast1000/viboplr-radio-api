@@ -13,7 +13,7 @@ use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::db::{Now, Station};
+use crate::db::{Found, Now, Station};
 use crate::ratelimit::{Kind, Verdict};
 use crate::{iso, now_ts, AppState};
 
@@ -27,6 +27,8 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/json/stations/{uuid}/history", get(history))
         .route("/json/stations/{uuid}/status", get(status))
         .route("/json/now", get(now_batch))
+        .route("/json/search/now", get(search_now))
+        .route("/json/search/plays", get(search_plays))
         .route("/json/stats", get(stats))
         .layer(middleware::from_fn_with_state(st.clone(), rate_limit));
     Router::new()
@@ -350,6 +352,90 @@ async fn now_batch(State(st): State<Arc<AppState>>, Query(q): Query<BatchQuery>)
         .map(|(u, name, n)| json!({ "stationuuid": u, "name": name, "monitored": w.contains_key(u), "now": now_json(n) }))
         .collect();
     ok(Value::Array(out), 30)
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    artist: Option<String>,
+    title: Option<String>,
+    q: Option<String>,
+    all: Option<bool>,
+    limit: Option<u32>,
+    before: Option<String>,
+    since: Option<String>,
+}
+
+impl SearchQuery {
+    fn fts(&self) -> Result<String, Response> {
+        crate::search::fts_query(self.artist.as_deref(), self.title.as_deref(), self.q.as_deref())
+            .ok_or_else(|| err(StatusCode::BAD_REQUEST, "give artist, title or q, with at least 2 letters or digits", None))
+    }
+
+    fn limit(&self) -> u32 {
+        self.limit.unwrap_or(50).clamp(1, 100)
+    }
+}
+
+fn time_param(name: &str, v: Option<&str>) -> Result<Option<i64>, Response> {
+    match v.map(parse_time) {
+        Some(None) => Err(err(StatusCode::BAD_REQUEST, &format!("{name}: use an ISO 8601 time or unix seconds"), None)),
+        Some(t) => Ok(t),
+        None => Ok(None),
+    }
+}
+
+fn found_now_json(f: &Found) -> Value {
+    json!({
+        "raw": f.raw, "artist": f.artist, "title": f.title, "is_song": f.is_song,
+        "since": iso(f.at), "checked_at": iso(f.checked_at),
+    })
+}
+
+/// Stations playing a matching title now: monitored stations, and others
+/// someone asked about recently. Never starts a check.
+async fn search_now(State(st): State<Arc<AppState>>, Query(q): Query<SearchQuery>) -> Response {
+    let query = match q.fts() {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    // A monitored station is checked at least every tier 2 interval; allow
+    // one missed check before its title stops counting as "now".
+    let within = 2 * st.cfg.tier2_interval.as_secs() as i64;
+    let found = match st.db.search_now(query, now_ts() - within, !q.all.unwrap_or(false), q.limit()).await {
+        Ok(f) => f,
+        Err(e) => return internal(e),
+    };
+    let w = st.watched.read().await;
+    let stations: Vec<Value> = found
+        .iter()
+        .map(|f| json!({ "stationuuid": f.uuid, "name": f.name, "monitored": w.contains_key(&f.uuid), "now": found_now_json(f) }))
+        .collect();
+    ok(json!({ "seen_within_s": within, "stations": stations }), 30)
+}
+
+/// Matching plays from history (monitored stations), newest first.
+async fn search_plays(State(st): State<Arc<AppState>>, Query(q): Query<SearchQuery>) -> Response {
+    let query = match q.fts() {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    let (before, since) = match (time_param("before", q.before.as_deref()), time_param("since", q.since.as_deref())) {
+        (Ok(b), Ok(s)) => (b, s),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    let found = match st.db.search_plays(query, before, since, !q.all.unwrap_or(false), q.limit()).await {
+        Ok(f) => f,
+        Err(e) => return internal(e),
+    };
+    let w = st.watched.read().await;
+    let plays: Vec<Value> = found
+        .iter()
+        .map(|f| json!({
+            "stationuuid": f.uuid, "name": f.name, "monitored": w.contains_key(&f.uuid),
+            "started_at": iso(f.at), "raw": f.raw, "artist": f.artist, "title": f.title, "is_song": f.is_song,
+        }))
+        .collect();
+    ok(json!({ "history_days": st.cfg.history_days, "plays": plays }), 60)
 }
 
 async fn stats(State(st): State<Arc<AppState>>) -> Response {
