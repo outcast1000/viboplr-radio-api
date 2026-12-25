@@ -146,6 +146,8 @@ struct Resolved {
     station: Station,
     monitored: bool,
     tier: Option<u8>,
+    /// Where a monitored station's titles come from: icy | zeno | triton.
+    title_source: Option<&'static str>,
     now: Option<Now>,
     /// monitor | cache | live | stale | unavailable
     source: &'static str,
@@ -158,12 +160,15 @@ async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved,
     let uuid = uuid.to_ascii_lowercase();
     let t = now_ts();
 
-    let tier = st.watched.read().await.get(&uuid).map(|w| w.tier(st, t));
+    let (tier, title_source) = match st.watched.read().await.get(&uuid) {
+        Some(w) => (Some(w.tier(&st.cfg, t)), Some(w.source.name())),
+        None => (None, None),
+    };
     if tier.is_some() {
         let station = st.db.station(uuid.clone()).await.map_err(internal)?;
         let now = st.db.now(uuid.clone()).await.map_err(internal)?;
         if let Some(station) = station {
-            return Ok(Resolved { station, monitored: true, tier, now, source: "monitor" });
+            return Ok(Resolved { station, monitored: true, tier, title_source, now, source: "monitor" });
         }
     }
 
@@ -176,7 +181,7 @@ async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved,
     let mut now = st.db.now(uuid.clone()).await.map_err(internal)?;
     let fresh = |n: &Option<Now>| n.as_ref().is_some_and(|n| t - n.checked_at < cache);
     if let (Some(s), true) = (&station, fresh(&now)) {
-        return Ok(Resolved { station: s.clone(), monitored: false, tier: None, now, source: "cache" });
+        return Ok(Resolved { station: s.clone(), monitored: false, tier: None, title_source: None, now, source: "cache" });
     }
 
     // One live check per station at a time; others wait and get its result.
@@ -185,7 +190,7 @@ async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved,
     station = st.db.station(uuid.clone()).await.map_err(internal)?;
     now = st.db.now(uuid.clone()).await.map_err(internal)?;
     if let (Some(s), true) = (&station, fresh(&now)) {
-        return Ok(Resolved { station: s.clone(), monitored: false, tier: None, now, source: "cache" });
+        return Ok(Resolved { station: s.clone(), monitored: false, tier: None, title_source: None, now, source: "cache" });
     }
 
     // Budget: per IP first, then service-wide.
@@ -197,7 +202,7 @@ async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved,
     if let Some(retry) = denied {
         st.stats.live_denied.fetch_add(1, Ordering::Relaxed);
         return match station {
-            Some(s) => Ok(Resolved { station: s, monitored: false, tier: None, source: if now.is_some() { "stale" } else { "unavailable" }, now }),
+            Some(s) => Ok(Resolved { station: s, monitored: false, tier: None, title_source: None, source: if now.is_some() { "stale" } else { "unavailable" }, now }),
             None => Err(err(StatusCode::SERVICE_UNAVAILABLE, "this station is not monitored and the live check budget is used up; try again later", Some(retry))),
         };
     }
@@ -223,9 +228,9 @@ async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved,
     let Some(station) = station else { return Err(internal("station vanished")) };
 
     st.stats.live_checks.fetch_add(1, Ordering::Relaxed);
-    crate::check_station(st, &uuid, &station.name, &station.url, false).await;
+    crate::check_station(st, &uuid, &station.name, &station.url, false, true).await;
     let now = st.db.now(uuid.clone()).await.map_err(internal)?;
-    Ok(Resolved { station, monitored: false, tier: None, now, source: "live" })
+    Ok(Resolved { station, monitored: false, tier: None, title_source: None, now, source: "live" })
 }
 
 // ---------- handlers ----------
@@ -237,19 +242,21 @@ async fn station(State(st): State<Arc<AppState>>, Extension(ClientIp(ip)): Exten
     };
     let t = now_ts();
     let u = r.station.uuid.clone();
-    let (stream, checks, uptime) = match (
+    let (stream, checks, uptime, listeners) = match (
         st.db.stream_info(u.clone()).await,
         st.db.last_checks(u.clone(), 1).await,
         st.db.uptime(u.clone(), t).await,
+        st.db.listeners(u.clone()).await,
     ) {
-        (Ok(a), Ok(b), Ok(c)) => (a, b, c),
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return internal(e),
+        (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => return internal(e),
     };
     let last = checks.first();
     let mut v = station_json(&r.station);
     let o = v.as_object_mut().unwrap();
     o.insert("monitored".into(), json!(r.monitored));
     o.insert("tier".into(), json!(r.tier));
+    o.insert("title_source".into(), json!(r.title_source.unwrap_or("icy")));
     o.insert("now".into(), now_json(&r.now));
     o.insert("now_source".into(), json!(r.source));
     o.insert("stream".into(), stream.unwrap_or(Value::Null));
@@ -262,6 +269,10 @@ async fn station(State(st): State<Arc<AppState>>, Extension(ClientIp(ip)): Exten
         "uptime_24h": uptime.uptime_24h,
         "uptime_7d": uptime.uptime_7d,
     }));
+    o.insert("listeners".into(), match listeners {
+        Some((current, peak, source, at)) => json!({ "current": current, "peak": peak, "source": source, "updated_at": iso(at) }),
+        None => Value::Null,
+    });
     o.insert("schedule".into(), Value::Null);
     ok(v, 30)
 }
@@ -316,7 +327,7 @@ async fn status(State(st): State<Arc<AppState>>, Path(uuid): Path<String>) -> Re
     }
     let uuid = uuid.to_ascii_lowercase();
     let t = now_ts();
-    let tier = st.watched.read().await.get(&uuid).map(|w| w.tier(&st, t));
+    let tier = st.watched.read().await.get(&uuid).map(|w| w.tier(&st.cfg, t));
     let (checks, uptime) = match (st.db.last_checks(uuid.clone(), 20).await, st.db.uptime(uuid.clone(), t).await) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return internal(e),
@@ -505,15 +516,13 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
         Ok(s) => s,
         Err(e) => return internal(e),
     };
-    let (tier1, tier2) = {
-        let w = st.watched.read().await;
-        let t1 = w.values().filter(|x| x.tier(&st, t) == 1).count();
-        (t1, w.len() - t1)
-    };
+    let sched = crate::scheduler::summary(&st).await;
+    let [tier1, tier2, tier3] = sched.tiers;
+    let candidates = st.candidates.read().await.len();
     let (ips, banned) = st.limiter.tracked();
     let s = &st.stats;
     let uptime = st.started.elapsed().as_secs();
-    let meters = [("streams", &s.stream_bytes), ("radio_browser", &st.rb.bytes), ("responses", &s.response_bytes)];
+    let meters = [("streams", &s.stream_bytes), ("platforms", &s.platform_bytes), ("status_pages", &s.status_bytes), ("radio_browser", &st.rb.bytes), ("responses", &s.response_bytes)];
     let round = |v: f64, d: i32| (v * 10f64.powi(d)).round() / 10f64.powi(d);
     let mut bandwidth = serde_json::Map::new();
     // What the service itself counted, per source: payload only.
@@ -553,9 +562,14 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
     ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_s": uptime,
-        "monitored": tier1 + tier2, "tier1": tier1, "tier2": tier2,
+        "monitored": tier1 + tier2 + tier3, "tier1": tier1, "tier2": tier2, "tier3": tier3,
+        "candidates": candidates, "title_sources": sched.sources,
+        "servers_with_status_page": st.servers.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|s| s.kind.is_some()).count(),
+        "platform_checks": s.platform_checks.load(Ordering::Relaxed),
+        "check_budget_per_h": st.cfg.check_budget_per_h, "expected_checks_per_h": sched.checks_per_h.round(),
         "tier1_interval_s": st.cfg.tier1_interval.as_secs(), "tier2_interval_s": st.cfg.tier2_interval.as_secs(),
-        "tier2_after_s": st.cfg.tier2_after.as_secs(), "ondemand_cache_s": st.cfg.ondemand_cache.as_secs(),
+        "tier2_after_s": st.cfg.tier2_after.as_secs(), "tier3_interval_s": st.cfg.tier3_interval.as_secs(),
+        "tier3_after_s": st.cfg.tier3_after.as_secs(), "ondemand_cache_s": st.cfg.ondemand_cache.as_secs(),
         "checks_last_hour": db.checks_last_hour, "plays_stored": db.plays_stored, "stations_known": db.stations_known,
         "scheduled_checks": s.scheduled_checks.load(Ordering::Relaxed),
         "live_checks": s.live_checks.load(Ordering::Relaxed),

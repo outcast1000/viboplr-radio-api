@@ -25,8 +25,8 @@ against an in-memory database (`Db::open(":memory:")`), and the `stream.rs` test
 against a local TCP server: ICY, Shoutcast v1, chunked, redirects and refused private addresses.
 Nothing needs network access.
 
-`tools/probe.mjs` (feasibility) and `tools/rcvbuf-spike/` (a separate Cargo project, issue #4)
-are measurement tools, not part of the service. Measure network behaviour on a real Linux host:
+`tools/probe.mjs` (feasibility), `tools/platforms.mjs` (platform metadata and status pages) and
+`tools/rcvbuf-spike/` (a separate Cargo project, issue #4) are measurement tools, not part of the service. Measure network behaviour on a real Linux host:
 Docker Desktop relays container TCP through a host proxy, which distorts the results.
 
 ## Configuration
@@ -48,11 +48,16 @@ serves the axum router.
 **Two ways a station gets checked**, both through `main.rs::check_station` (probe → clean →
 `db.save_check`):
 
-1. **Monitored** (`scheduler.rs`): the Radio Browser top N live in the in-memory `watched` map.
-   A 1 s tick launches the stations that are due, limited by a semaphore (`CHECK_CONCURRENCY`).
-   A station is tier 1 when its title changed within `TIER2_AFTER_S`, and tier 2 otherwise. The
-   tier only sets the next interval. Only monitored checks pass `record_play = true`, so only
-   they write `plays` (history).
+1. **Monitored** (`scheduler.rs`): the Radio Browser top N are candidates (`AppState::candidates`,
+   `top_rank` in the database). `rebalance` (every 60 s) puts them in the in-memory `watched` map
+   in rank order while their expected checks fit in `CHECK_BUDGET_PER_H`, and drops the lowest
+   ranked when the total is 10% over. A 1 s tick launches the stations that are due, limited by a
+   semaphore (`CHECK_CONCURRENCY`). A station is tier 3 (status only) when it sent no title for
+   `TIER3_AFTER_S` or failed `TIER3_FAILS` checks in a row; otherwise tier 1 when its title
+   changed within `TIER2_AFTER_S`, and tier 2 if not. The tier only sets the next interval. A
+   station's tier state is rebuilt from the database (`Db::watch_state`) when it is admitted, so
+   restarts keep it. Only monitored checks pass `record_play = true`, so only they write `plays`
+   (history).
 2. **On demand** (`api.rs::resolve`): for any other uuid. The steps are: check the uuid's format;
    look in the negative cache of uuids Radio Browser did not know (`AppState::unknown`, 1 h);
    serve a cached result under `ONDEMAND_CACHE_S`; take a single-flight lock per uuid
@@ -96,6 +101,15 @@ Modules:
   they're `null` when running on macOS; check them in Docker. The 60 s maintenance task in
   `main.rs` samples CPU and network.
 - `rb.rs`: Radio Browser client. It tries the servers in `RB_SERVERS` in turn.
+- `platforms.rs`: titles from Zeno.fm and Triton metadata services (`detect` picks the source by
+  stream URL). Fixed hosts, mount names restricted to safe characters, no redirects. The
+  scheduler gives these stations two clocks: `next_at` for platform checks (`check_platform`,
+  which writes only `now`/`plays` via `Db::save_title`) and `status_at` for an hourly stream
+  check that records status only (`with_title = false`). Three platform failures in a row send a
+  station back to ICY.
+- `listeners.rs`: hourly listener counts from Icecast `/status-json.xsl` and Shoutcast v2
+  `/stats?json=1`, one request per server, through `stream.rs` (same address checks). Which
+  servers have a page is kept in `AppState::servers`; others are asked again after a day.
 
 ## Build and deploy
 

@@ -11,8 +11,13 @@ pub struct Config {
     pub user_agent: String,
     pub rb_servers: Vec<String>,
 
-    /// How many of Radio Browser's most clicked stations we monitor.
+    /// How many of Radio Browser's most clicked stations are candidates for
+    /// monitoring. They are monitored in rank order while the expected checks
+    /// fit in `check_budget_per_h`.
     pub top_n: usize,
+    /// Expected scheduled checks per hour that monitoring may use; 0 = no
+    /// limit (monitor every candidate).
+    pub check_budget_per_h: u32,
     pub top_refresh: Duration,
 
     /// Tier 1: stations whose info changed recently.
@@ -20,6 +25,17 @@ pub struct Config {
     /// Tier 2: stations whose info has not changed for `tier2_after`.
     pub tier2_interval: Duration,
     pub tier2_after: Duration,
+    /// Tier 3: stations that gave no title for `tier3_after`, or failed
+    /// `tier3_fails` checks in a row. Status only.
+    pub tier3_interval: Duration,
+    pub tier3_after: Duration,
+    pub tier3_fails: u32,
+    /// Read titles from stream platforms' metadata endpoints where they
+    /// have one (Zeno.fm, Triton), instead of from the stream.
+    pub platforms: bool,
+    /// How often listener counts are read from stream servers' status
+    /// pages (`listeners.rs`); 0 = never.
+    pub listeners_interval: Duration,
 
     pub check_concurrency: usize,
     pub check_timeout: Duration,
@@ -99,11 +115,17 @@ impl Config {
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .collect(),
-            top_n: var("TOP_N", 500),
+            top_n: var("TOP_N", 1000),
+            check_budget_per_h: var("CHECK_BUDGET_PER_H", 6500),
             top_refresh: secs("TOP_REFRESH_S", 86_400),
             tier1_interval: secs("TIER1_INTERVAL_S", 180),
             tier2_interval: secs("TIER2_INTERVAL_S", 600),
             tier2_after: secs("TIER2_AFTER_S", 600),
+            tier3_interval: secs("TIER3_INTERVAL_S", 3600),
+            tier3_after: secs("TIER3_AFTER_S", 86_400),
+            tier3_fails: var("TIER3_FAILS", 3),
+            platforms: var("PLATFORMS", true),
+            listeners_interval: secs("LISTENERS_INTERVAL_S", 3600),
             check_concurrency: var("CHECK_CONCURRENCY", 32),
             check_timeout: secs("CHECK_TIMEOUT_S", 10),
             max_read_bytes: var("MAX_READ_BYTES", 131_072),

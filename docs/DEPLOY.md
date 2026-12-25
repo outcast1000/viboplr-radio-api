@@ -72,7 +72,7 @@ but it would affect every site on the server.
 curl -s https://radio.viboplr.com/health
 curl -s https://radio.viboplr.com/json/stats | jq
 ```
-`/json/stats` shows how many stations are in tier 1 and tier 2, checks in the last hour, and clients blocked.
+`/json/stats` shows how many stations are in each tier, the candidates, the check budget against the expected checks per hour, title sources, servers with a status page, bandwidth per source (streams, platforms, status pages), checks in the last hour, and clients blocked.
 It also shows resource use:
 ```bash
 curl -s https://radio.viboplr.com/json/stats | jq '{bandwidth, process}'

@@ -2,8 +2,10 @@ mod api;
 mod config;
 mod db;
 mod icy;
+mod listeners;
 mod metrics;
 mod net;
+mod platforms;
 mod ratelimit;
 mod rb;
 mod scheduler;
@@ -23,7 +25,7 @@ use config::Config;
 use db::Db;
 use ratelimit::Limiter;
 use rb::Rb;
-use scheduler::Watched;
+use scheduler::{Candidate, Watched};
 
 #[derive(Default)]
 pub struct Stats {
@@ -33,6 +35,11 @@ pub struct Stats {
     pub rate_limited: AtomicU64,
     /// Bytes received from radio streams (scheduled and live checks).
     pub stream_bytes: metrics::Meter,
+    /// Bytes received from platform metadata endpoints (`platforms.rs`).
+    pub platform_bytes: metrics::Meter,
+    pub platform_checks: AtomicU64,
+    /// Bytes received from stream servers' status pages (`listeners.rs`).
+    pub status_bytes: metrics::Meter,
     /// Bytes of API response bodies sent to clients (before Cloudflare).
     pub response_bytes: metrics::Meter,
     pub cpu: metrics::CpuSampler,
@@ -44,10 +51,17 @@ pub struct AppState {
     pub db: Db,
     pub rb: Rb,
     pub streams: stream::StreamClient,
+    /// For platform metadata endpoints (fixed hosts, no redirects).
+    pub platforms: reqwest::Client,
     pub limiter: Limiter,
+    /// Radio Browser's top list, in rank order: the stations we may monitor.
+    pub candidates: RwLock<Vec<Candidate>>,
+    /// The candidates monitored now (see `scheduler::rebalance`).
     pub watched: RwLock<HashMap<String, Watched>>,
     pub stats: Stats,
     pub started: Instant,
+    /// Stream servers by origin: which status page they have.
+    pub servers: Mutex<HashMap<String, listeners::Server>>,
     inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     unknown: Mutex<HashMap<String, Instant>>,
 }
@@ -86,8 +100,21 @@ pub fn iso(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()).unwrap_or_default()
 }
 
-/// Checks one station and stores the result. Returns true when its title changed.
-pub async fn check_station(st: &AppState, uuid: &str, name: &str, url: &str, record_play: bool) -> bool {
+/// What one check found.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Outcome {
+    /// The stream answered.
+    pub ok: bool,
+    /// It sent a non-empty title.
+    pub title: bool,
+    /// The title differs from the previous one.
+    pub changed: bool,
+}
+
+/// Checks one station's stream and stores the result. `with_title`: false
+/// when a platform gives its titles (`check_platform`); the check then only
+/// records status and stream details.
+pub async fn check_station(st: &AppState, uuid: &str, name: &str, url: &str, record_play: bool, with_title: bool) -> Outcome {
     let cfg = &st.cfg;
     let probe = icy::probe(&st.streams, url, cfg.check_timeout, cfg.max_read_bytes, cfg.allow_private_networks).await;
     let cleaned = probe.title.as_deref().map(|raw| {
@@ -96,13 +123,32 @@ pub async fn check_station(st: &AppState, uuid: &str, name: &str, url: &str, rec
     });
     tracing::debug!(uuid, ok = probe.ok, title = ?probe.title, err = ?probe.error, bytes = probe.bytes, "checked");
     st.stats.stream_bytes.add(probe.bytes, now_ts());
-    match st.db.save_check(uuid.to_string(), probe, cleaned, record_play, now_ts()).await {
+    let (ok, title) = (probe.ok, probe.title.is_some());
+    let changed = match st.db.save_check(uuid.to_string(), probe, cleaned, record_play, with_title, now_ts()).await {
         Ok(changed) => changed,
         Err(e) => {
             tracing::error!("saving check for {uuid}: {e}");
             false
         }
-    }
+    };
+    Outcome { ok, title: title && with_title, changed }
+}
+
+/// Reads what a station plays from its platform and stores the title. Says
+/// nothing about the stream itself, so `Outcome::ok` means the platform answered.
+pub async fn check_platform(st: &AppState, uuid: &str, name: &str, src: &platforms::Source, record_play: bool) -> Result<(Outcome, platforms::Meta), String> {
+    let mut bytes = 0;
+    let res = platforms::fetch(&st.platforms, src, now_ts(), &mut bytes).await;
+    st.stats.platform_bytes.add(bytes, now_ts());
+    st.stats.platform_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::debug!(uuid, source = src.name(), ?res, bytes, "platform checked");
+    let meta = res?;
+    let cleaned = meta.raw.as_deref().map(|raw| icy::clean(raw, &[name]));
+    let changed = st.db.save_title(uuid.to_string(), meta.raw.clone(), cleaned, record_play, now_ts()).await.map_err(|e| {
+        tracing::error!("saving title for {uuid}: {e}");
+        "database error".to_string()
+    })?;
+    Ok((Outcome { ok: true, title: meta.raw.is_some(), changed }, meta))
 }
 
 async fn shutdown() {
@@ -134,10 +180,13 @@ async fn main() {
     let st = Arc::new(AppState {
         rb: Rb::new(net::api_client(&cfg), cfg.rb_servers.clone()),
         streams: stream::StreamClient::new(&cfg),
+        platforms: platforms::client(&cfg),
         limiter: Limiter::new(cfg.rate_per_ip_per_min, cfg.ondemand_per_ip_per_min, cfg.ondemand_global_per_min, cfg.ban_after_rejects, cfg.ban_window, cfg.ban_duration),
+        candidates: RwLock::new(Vec::new()),
         watched: RwLock::new(HashMap::new()),
         stats: Stats::default(),
         started: Instant::now(),
+        servers: Mutex::new(HashMap::new()),
         inflight: Mutex::new(HashMap::new()),
         unknown: Mutex::new(HashMap::new()),
         db,
@@ -158,6 +207,7 @@ async fn main() {
         });
     }
     tokio::spawn(scheduler::run(st.clone()));
+    tokio::spawn(listeners::run(st.clone()));
     // Retention, hourly.
     {
         let st = st.clone();

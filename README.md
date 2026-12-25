@@ -15,8 +15,18 @@ Live at **https://radio.viboplr.com**. A single Rust binary (~9 MB, ~20 MB RAM) 
 
 ## What is monitored
 
-- The **500 most clicked** Radio Browser stations are checked continuously. **Tier 1** (title
-  changed recently) every **180 s**. **Tier 2** (no change for **10 min**) every **600 s**.
+- Radio Browser's **1,000 most clicked** stations are candidates. They are monitored from the
+  top down while the stream checks they need fit in a budget of **6,500 checks an hour** (about
+  650–700 stations). **Tier 1** (title changed recently) every **180 s**. **Tier 2** (no change for
+  **10 min**) every **600 s**. **Tier 3** (no title for **24 h**, e.g. HLS streams, or **3**
+  failed checks in a row) every **hour**, status only; a title brings a station back to tier 1.
+  `tier` in responses is 1, 2 or 3.
+- Stations on **Zeno.fm** and **Triton (StreamTheWorld)** get their titles from the platform's
+  own metadata service, a few hundred bytes instead of a piece of the stream; Triton's are
+  checked again right after the current song ends. Their stream is checked hourly for status.
+  `title_source` in `/json/stations/{uuid}` is `icy`, `zeno` or `triton`.
+- **Listener counts** come hourly from the status pages of Icecast and Shoutcast v2 servers that
+  publish one (`listeners` in `/json/stations/{uuid}`, `null` otherwise).
 - **Any other station** is checked when someone asks for it. The answer is cached for **180 s**.
   These stations get now playing and status, but no history.
 

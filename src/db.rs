@@ -1,6 +1,7 @@
 //! SQLite storage. One connection behind a mutex; every call runs on the
 //! blocking pool so the async workers never wait on disk.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -65,6 +66,14 @@ CREATE TABLE IF NOT EXISTS checks (
 );
 CREATE INDEX IF NOT EXISTS checks_station ON checks(uuid, at DESC);
 CREATE INDEX IF NOT EXISTS checks_at ON checks(at);
+-- Listener counts from stream servers' status pages (listeners.rs).
+CREATE TABLE IF NOT EXISTS listeners (
+    uuid TEXT PRIMARY KEY,
+    current INTEGER,
+    peak INTEGER,
+    source TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 
 -- Full-text search over artist and title, ignoring case and accents.
 -- History: an index over `plays`, kept in sync by triggers (rows are only
@@ -108,6 +117,21 @@ pub struct Station {
     pub tags: Option<String>,
     pub top_rank: Option<i64>,
     pub fetched_at: i64,
+}
+
+/// A station's past, as `Db::watch_state` finds it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WatchState {
+    /// When its current title (or lack of one) started.
+    pub since: Option<i64>,
+    /// The last time a check saw a title.
+    pub last_title_at: Option<i64>,
+    pub first_check: Option<i64>,
+    pub checks: i64,
+    /// Checks in the last 3 hours.
+    pub checks_3h: i64,
+    /// Failed checks in a row, most recent first (at most 10).
+    pub fails: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -223,6 +247,30 @@ fn upsert_station(c: &Connection, s: &RbStation, top_rank: Option<i64>, now: i64
     Ok(())
 }
 
+/// Updates `now` with a title seen at `now`, and adds a play when it changed
+/// (if `record_play`). Returns true when it changed.
+fn apply_title(c: &Connection, uuid: &str, raw: Option<&str>, cleaned: Option<Cleaned>, record_play: bool, now: i64) -> rusqlite::Result<bool> {
+    let prev: Option<Option<String>> = c.query_row("SELECT raw FROM now WHERE uuid = ?1", [uuid], |r| r.get(0)).optional()?;
+    if prev.as_ref().is_some_and(|p| p.as_deref() == raw) {
+        c.execute("UPDATE now SET checked_at = ?2 WHERE uuid = ?1", params![uuid, now])?;
+        return Ok(false);
+    }
+    let cl = cleaned.unwrap_or(Cleaned { artist: None, title: None, is_song: false });
+    c.execute(
+        "INSERT INTO now (uuid, raw, artist, title, is_song, since, checked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+         ON CONFLICT(uuid) DO UPDATE SET raw = excluded.raw, artist = excluded.artist, title = excluded.title,
+           is_song = excluded.is_song, since = excluded.since, checked_at = excluded.checked_at",
+        params![uuid, raw, cl.artist, cl.title, cl.is_song, now],
+    )?;
+    if record_play && let Some(raw) = raw {
+        c.execute(
+            "INSERT INTO plays (uuid, started_at, raw, artist, title, is_song) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![uuid, now, raw, cl.artist, cl.title, cl.is_song],
+        )?;
+    }
+    Ok(true)
+}
+
 fn none_if_empty(s: &Option<String>) -> Option<&str> {
     s.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
@@ -296,6 +344,36 @@ impl Db {
         .await
     }
 
+    /// What the scheduler needs to know about stations it starts to monitor,
+    /// so a restart or a re-admission doesn't reset their tiers.
+    pub async fn watch_state(&self, uuids: Vec<String>, now: i64) -> rusqlite::Result<HashMap<String, WatchState>> {
+        self.call(move |c| {
+            let mut recent_n = c.prepare("SELECT COUNT(*) FROM checks WHERE uuid = ?1 AND at > ?2")?;
+            let mut now_q = c.prepare("SELECT since, CASE WHEN raw IS NOT NULL THEN checked_at END FROM now WHERE uuid = ?1")?;
+            let mut play_q = c.prepare("SELECT MAX(started_at) FROM plays WHERE uuid = ?1")?;
+            let mut checks_q = c.prepare("SELECT MIN(at), COUNT(*) FROM checks WHERE uuid = ?1")?;
+            let mut recent_q = c.prepare("SELECT ok FROM checks WHERE uuid = ?1 ORDER BY at DESC LIMIT 10")?;
+            let mut out = HashMap::with_capacity(uuids.len());
+            for u in uuids {
+                let (since, titled_at): (Option<i64>, Option<i64>) =
+                    now_q.query_row([&u], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.unwrap_or((None, None));
+                let played: Option<i64> = play_q.query_row([&u], |r| r.get(0))?;
+                let (first_check, checks): (Option<i64>, i64) = checks_q.query_row([&u], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let checks_3h: i64 = recent_n.query_row(params![u, now - 3 * 3600], |r| r.get(0))?;
+                let mut fails = 0;
+                for ok in recent_q.query_map([&u], |r| r.get::<_, bool>(0))? {
+                    if ok? {
+                        break;
+                    }
+                    fails += 1;
+                }
+                out.insert(u, WatchState { since, last_title_at: titled_at.max(played), first_check, checks, checks_3h, fails });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     pub async fn station(&self, uuid: String) -> rusqlite::Result<Option<Station>> {
         self.call(move |c| {
             c.query_row(&format!("SELECT {STATION_COLS} FROM stations WHERE uuid = ?1"), [uuid], station_row).optional()
@@ -331,7 +409,9 @@ impl Db {
 
     /// Stores one check. Returns true when the title changed.
     /// `record_play`: add a history row on change (monitored stations only).
-    pub async fn save_check(&self, uuid: String, probe: Probe, cleaned: Option<Cleaned>, record_play: bool, now: i64) -> rusqlite::Result<bool> {
+    /// `with_title`: false when another source gives this station's titles;
+    /// the check then only records status and stream details.
+    pub async fn save_check(&self, uuid: String, probe: Probe, cleaned: Option<Cleaned>, record_play: bool, with_title: bool, now: i64) -> rusqlite::Result<bool> {
         self.call(move |c| {
             let tx = c.transaction()?;
             tx.execute(
@@ -347,31 +427,51 @@ impl Db {
                         params![uuid, serde_json::to_string(info).unwrap_or_default(), now],
                     )?;
                 }
-                let prev: Option<Option<String>> = tx.query_row("SELECT raw FROM now WHERE uuid = ?1", [&uuid], |r| r.get(0)).optional()?;
-                let cl = cleaned.unwrap_or(Cleaned { artist: None, title: None, is_song: false });
-                match prev {
-                    Some(p) if p == probe.title => {
-                        tx.execute("UPDATE now SET checked_at = ?2 WHERE uuid = ?1", params![uuid, now])?;
-                    }
-                    _ => {
-                        changed = true;
-                        tx.execute(
-                            "INSERT INTO now (uuid, raw, artist, title, is_song, since, checked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
-                             ON CONFLICT(uuid) DO UPDATE SET raw = excluded.raw, artist = excluded.artist, title = excluded.title,
-                               is_song = excluded.is_song, since = excluded.since, checked_at = excluded.checked_at",
-                            params![uuid, probe.title, cl.artist, cl.title, cl.is_song, now],
-                        )?;
-                        if record_play && let Some(raw) = &probe.title {
-                            tx.execute(
-                                "INSERT INTO plays (uuid, started_at, raw, artist, title, is_song) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                                params![uuid, now, raw, cl.artist, cl.title, cl.is_song],
-                            )?;
-                        }
-                    }
+                if with_title {
+                    changed = apply_title(&tx, &uuid, probe.title.as_deref(), cleaned, record_play, now)?;
                 }
             }
             tx.commit()?;
             Ok(changed)
+        })
+        .await
+    }
+
+    /// Stores a title read from a platform's metadata (`platforms.rs`), which
+    /// says nothing about the stream's status. Returns true when it changed.
+    pub async fn save_title(&self, uuid: String, raw: Option<String>, cleaned: Option<Cleaned>, record_play: bool, now: i64) -> rusqlite::Result<bool> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let changed = apply_title(&tx, &uuid, raw.as_deref(), cleaned, record_play, now)?;
+            tx.commit()?;
+            Ok(changed)
+        })
+        .await
+    }
+
+    pub async fn save_listeners(&self, counts: Vec<crate::listeners::Count>, now: i64) -> rusqlite::Result<()> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            {
+                let mut st = tx.prepare(
+                    "INSERT INTO listeners (uuid, current, peak, source, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(uuid) DO UPDATE SET current = excluded.current, peak = excluded.peak,
+                       source = excluded.source, updated_at = excluded.updated_at",
+                )?;
+                for n in &counts {
+                    st.execute(params![n.uuid, n.current, n.peak, n.source, now])?;
+                }
+            }
+            tx.commit()
+        })
+        .await
+    }
+
+    /// A station's latest listener count: (current, peak, source, updated_at).
+    pub async fn listeners(&self, uuid: String) -> rusqlite::Result<Option<(Option<i64>, Option<i64>, String, i64)>> {
+        self.call(move |c| {
+            c.query_row("SELECT current, peak, source, updated_at FROM listeners WHERE uuid = ?1", [uuid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .optional()
         })
         .await
     }
@@ -594,6 +694,8 @@ impl Db {
             c.execute("DELETE FROM now WHERE checked_at < ?1 AND uuid NOT IN (SELECT uuid FROM stations WHERE top_rank IS NOT NULL)", [old])?;
             c.execute("DELETE FROM stream_info WHERE updated_at < ?1 AND uuid NOT IN (SELECT uuid FROM stations WHERE top_rank IS NOT NULL)", [old])?;
             c.execute("DELETE FROM stations WHERE fetched_at < ?1 AND top_rank IS NULL", [old])?;
+            // Counts older than a day aren't "now" any more.
+            c.execute("DELETE FROM listeners WHERE updated_at < ?1", [now - 86_400])?;
             c.execute_batch("PRAGMA optimize;")?;
             Ok((p, k))
         })
@@ -606,4 +708,30 @@ fn now_row(c: &Connection, uuid: &str) -> rusqlite::Result<Option<Now>> {
         Ok(Now { raw: r.get(0)?, artist: r.get(1)?, title: r.get(2)?, is_song: r.get(3)?, since: r.get(4)?, checked_at: r.get(5)? })
     })
     .optional()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rebuilds_watch_state_from_past_checks() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|c| {
+            c.execute_batch(
+                "INSERT INTO now (uuid, raw, since, checked_at) VALUES ('songs', 'A - B', 900, 1000), ('silent', NULL, 50, 1000);
+                 INSERT INTO plays (uuid, started_at, raw, is_song) VALUES ('songs', 900, 'A - B', 1), ('silent', 40, 'Old - Song', 1);
+                 INSERT INTO checks (uuid, at, ok) VALUES
+                   ('songs', 100, 1), ('songs', 1000, 1),
+                   ('silent', 10, 1), ('silent', 700, 1), ('silent', 800, 0), ('silent', 900, 0), ('silent', 1000, 0);",
+            )
+        })
+        .await
+        .unwrap();
+        let s = db.watch_state(vec!["songs".into(), "silent".into(), "new".into()], 999 + 3 * 3600).await.unwrap();
+        assert_eq!(s["songs"], WatchState { since: Some(900), last_title_at: Some(1000), first_check: Some(100), checks: 2, checks_3h: 1, fails: 0 });
+        // No title now: the last one is its latest play.
+        assert_eq!(s["silent"], WatchState { since: Some(50), last_title_at: Some(40), first_check: Some(10), checks: 5, checks_3h: 1, fails: 3 });
+        assert_eq!(s["new"], WatchState::default());
+    }
 }

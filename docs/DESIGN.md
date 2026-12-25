@@ -27,8 +27,8 @@ The limit is bandwidth, not CPU, so **we can't watch all 70k stations all the ti
 | Topic | Decision |
 |---|---|
 | Language | **Rust** (tokio, axum, reqwest/rustls, rusqlite). ~9 MB binary, ~20 MB RAM |
-| Monitored set | Radio Browser **top 500** by clicks, refreshed daily |
-| Frequency | **Tier 1: 180 s.** A station drops to **tier 2: 600 s** when its info has not changed for 600 s, and returns to tier 1 on the next change. All configurable |
+| Monitored set | Radio Browser **top 1,000** by clicks (refreshed daily) are candidates, monitored in rank order within a **budget of 6,500 checks/h** (§3.1). Was a fixed top 500 until 2026-12-25 |
+| Frequency | **Tier 1: 180 s.** A station drops to **tier 2: 600 s** when its info has not changed for 600 s, and returns to tier 1 on the next change. **Tier 3: 3600 s**, status only, after 24 h without a title or 3 failed checks in a row. All configurable |
 | Other stations | **Checked on demand**, result cached **180 s**. No history |
 | Abuse protection | Cloudflare in front, plus per-IP limits and temporary bans in the app |
 | Hosting | Docker container behind Nginx Proxy Manager, image built by GitHub Actions to GHCR |
@@ -41,8 +41,8 @@ The limit is bandwidth, not CPU, so **we can't watch all 70k stations all the ti
 | Expected mix (~60% tier 1) | ~2 | ~0.3 Mbit/s | ~95 GB |
 | On-demand, at the global cap of 30/min | 0.5 | ~0.07 Mbit/s | ≤ 23 GB |
 
-Stations without titles, and talk stations, quickly settle in tier 2. Stations that are offline
-stay in tier 2 as well, since nothing changes.
+Talk stations quickly settle in tier 2. Stations without titles and offline ones go to tier 3
+(§3.1).
 
 **Measured (2026-12-24, #3, #4):** a check costs far more on the wire than it reads. On the
 VPS, the 100 most-clicked stations averaged **~47 KB received per check against ~15 KB read**.
@@ -61,7 +61,27 @@ change: 57.9 KB received per check against 15.9 KB read, over all 500 monitored 
 checks. That's roughly 10–20% of songs on music stations. Lowering `RADIO_TIER1_INTERVAL_S`
 to 120 cuts this to ~5% for ~50% more traffic.
 
-### On demand (stations outside the top 500)
+### 3.1 Check budget and tier 3 (2026-12-25)
+
+On 2026-12-24, 163 of the 500 monitored stations could never give a title: 65 HLS, 15 without
+ICY metadata, 74 sending ICY metadata with an always empty `StreamTitle`, and 9 dead or failing
+most checks. They used ~16% of all checks (~1,050/h). Many are among the most popular stations
+(France Inter, BBC Radio 4, NPR, RTL), so they stay monitored, but in **tier 3**: one check an
+hour for status, back to tier 1 on the first title.
+
+The monitored set is now sized by a budget, not a count. Each station has an expected check
+rate: tier 3 costs 1/h; otherwise a moving average of its tier per check (tier 1 = 20/h,
+tier 2 = 6/h), seeded from its checks in the last 3 hours, or 20/h when it has none. Every 60 s
+`rebalance` adds the next candidates in rank order while the total fits in
+`CHECK_BUDGET_PER_H`, and drops the lowest ranked only when the total is 10% over, so tier
+changes don't churn the set. A station's state (last title, last change, failures, rate) is
+rebuilt from the database when it is admitted, so restarts keep tiers.
+
+Simulated on a copy of the production database: the same 6,500 checks/h monitor **~540–600
+stations** instead of 500, ~160 of them in tier 3; **~690** with platform metadata (§4.3.1). The budget counts checks, not bytes; a tier 3
+check of an HLS or no-ICY stream stops after the headers.
+
+### On demand (stations outside the monitored set)
 
 1. **Validation:** the uuid's format is checked. A uuid Radio Browser doesn't know is remembered for 1 h.
 2. **Cache:** a result less than `ONDEMAND_CACHE_S` old is served as is.
@@ -97,10 +117,16 @@ The connection uses a small TCP receive buffer (4 KB, set before connecting), wh
 burst a server can send before we close (§3). `ICY 200 OK` (Shoutcast v1) and chunked bodies are
 accepted.
 
-### 4.2 Server status (later: cheaper, detected automatically)
-When the `server` header says `Icecast 2.x`, try `{origin}/status-json.xsl` once. If it works
-and lists our mount, check that station through it from then on, grouped by host (one request
-per host per cycle). Same for Shoutcast v2 `/stats?sid=…&json=1`. Fall back to 4.1 on failure.
+### 4.2 Server status pages: listener counts (2026-12-25)
+Measured on Radio Browser's top 1,000 (`tools/platforms.mjs`): Icecast `/status-json.xsl` lists
+our mount for 107 stations, Shoutcast v2 `/stats?json=1` for 77. The `server` header doesn't
+predict support (proxies hide it), so each server is asked. Not used for titles: Icecast pages
+are large (median 10 KB, p90 79 KB, max 244 KB, against ~20 KB for an ICY check, unless many of
+our stations share a server, which is rare: 13 of 80), often mis-encoded (UTF-8 read as
+Latin-1), and Shoutcast's single-stream fallback sometimes picks another stream. They do give
+**listener counts** (current and peak), so `listeners.rs` reads them hourly, one request per
+server, and asks a server without a page again after a day. First run on the simulated set:
+98 stations from 97 servers, 3.7 MB including the discovery of ~600 servers.
 
 ### 4.3 Cleaning titles
 - Split `Artist - Title` on the first ` - `. Keep the raw string as well.
@@ -108,6 +134,27 @@ per host per cycle). Same for Shoutcast v2 `/stats?sid=…&json=1`. Fall back to
   no ` - `, is a URL, is all digits, or appears on a small blocklist (ads, "Unknown").
   Non-songs update `now` (shown as text) but are not added to history as tracks.
 - Ignore repeats: a new history row only when the cleaned title changes.
+
+### 4.3.1 Platform metadata: Zeno.fm and Triton (2026-12-25)
+Same measurement. For stations on these platforms the title comes from the platform's metadata
+service, and the stream is checked only hourly for status (`platforms.rs`):
+
+| Platform | Stations in top 1,000 | Answered | Agrees with ICY | Response |
+|---|---|---|---|---|
+| Zeno.fm (`api.zeno.fm/mounts/metadata/subscribe/{mount}`, first event) | 89 | 82 | 80 of 80 | ~130 B |
+| Triton (`np.tritondigital.com/public/nowplaying`) | 60 | 44 | 31 of 37 | ~1–5 KB |
+| Radio.co (`public.radio.co/stations/{id}/status`) | 4 | 3 | 3 of 3 | ~2 KB, not used (too few) |
+| AzuraCast (`/api/nowplaying`) | 14 | 13 | 9 of 13 | ~21 KB per server, not used |
+
+Triton's disagreements are timing (its data runs ahead of the stream), and 7 of its stations
+had a title where ICY had none. Triton reports each track's start and duration, so the next
+check is 10 s after the song should end (at least 60 s, at most the tier interval): short
+songs are no longer missed. A track that ended over 2 minutes ago means an ad break or talk:
+no title. Triton also returns the last N tracks, the album and cover art; history is not
+backfilled, since plays must be inserted in time order (§7).
+
+On the simulated set, platforms take 104 stations (56 Zeno, 48 Triton) off stream checks, so
+the same budget monitors ~690 stations instead of ~600. Platform responses averaged ~340 B.
 
 ### 4.4 HLS (later)
 HLS streams carry titles as ID3 tags in segments or in `#EXTINF` attributes. That needs
@@ -190,12 +237,15 @@ confirms or that several clients report. This should not be in the MVP.
 
 **v0.1 (done)**
 - Radio Browser top 500 sync, ICY checker, title cleaning, tier 1 / tier 2 scheduling
+- ~~Check budget and tier 3~~ done (2026-12-25): top 1,000 candidates within 6,500 checks/h
 - On-demand checks with cache, single flight and budgets. SSRF protection
 - `stations/{uuid}`, `now`, `history`, `status`, batch `now`, `stats`
 - Per-IP rate limits and temporary bans, retention, Docker image, CI
 
 **v0.2**
-- Icecast/Shoutcast status endpoints, which make one request per server
+- ~~Icecast/Shoutcast status endpoints~~ done (2026-12-25) for listener counts (§4.2)
+- ~~Platform metadata~~ done (2026-12-25): Zeno.fm and Triton titles, song-end scheduling (§4.3.1)
+- Triton album and cover art, and its history to fill gaps (#7)
 - Station logo check, cover art lookups
 - ~~`tracks/search`~~ done: `/json/search/now` and `/json/search/plays` (FTS5, #2), and
   `/json/search/stations` (both per station, with match counts and what each plays now)
