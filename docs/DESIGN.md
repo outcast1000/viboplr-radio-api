@@ -136,7 +136,7 @@ server, and asks a server without a page again after a day. First run on the sim
 - Ignore repeats: a new history row only when the cleaned title changes.
 - Other layouts some stations send (#6; checked against the live titles of the top 1,000,
   where only these changed): `Title by Artist - … on walmradio.com` (split on the last ` by `,
-  only when such a web-address tail follows); RadioMediaset's 9-field
+  only when a `… on <web address>` part follows, and not after credits like "Hosted by"); RadioMediaset's 9-field
   `ARTIST~TITLE~ALBUM~YEAR~?~DURATION~START~START~STATION`; form-encoded titles (`+` for
   spaces, no whitespace), where an artist sent twice in a row is kept once. Virgin Radio
   Classic Rock's 11-field `~` layout puts the title first and is left as a non-song.
