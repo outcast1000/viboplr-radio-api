@@ -182,6 +182,10 @@ impl Watched {
             self.schedule(cfg, now, None);
         } else {
             self.status_at = now + cfg.tier3_interval.as_secs() as i64;
+            // A stream that works again takes the station out of tier 3:
+            // don't leave its next title check an hour away.
+            let soon = now + interval(cfg, self.tier(cfg, now)).as_secs() as i64;
+            self.next_at = self.next_at.min(soon);
         }
         self.running = false;
     }
@@ -560,7 +564,7 @@ mod tests {
 
         // A song that ends in 100 s: check again 10 s after.
         let song = crate::Outcome { ok: true, title: true, changed: true };
-        w.platform_checked(Ok((song, Meta { raw: Some("A - B".into()), ends_at: Some(NOW + 100), mount: None })), &c, NOW);
+        w.platform_checked(Ok((song, Meta { raw: Some("A - B".into()), ends_at: Some(NOW + 100), ..Meta::default() })), &c, NOW);
         assert_eq!(w.next_at, NOW + 110);
         // Ended already (or a long one): between a minute and the tier interval.
         w.platform_checked(Ok((song, Meta { ends_at: Some(NOW - 30), ..Meta::default() })), &c, NOW);
@@ -582,12 +586,27 @@ mod tests {
     }
 
     #[test]
+    fn a_working_stream_brings_platform_titles_back_from_tier_3() {
+        let c = cfg();
+        let zeno = Candidate { uuid: "z".into(), name: "Z".into(), url: "https://stream.zeno.fm/abc".into() };
+        // Its stream failed before: tier 3, so the platform check is an hour away.
+        let s = WatchState { since: Some(NOW - 60), last_title_at: Some(NOW - 60), first_check: Some(NOW - 86_400), checks: 400, checks_3h: 18, fails: 5 };
+        let mut w = Watched::new(&zeno, 1, &s, &c, NOW);
+        let song = crate::Outcome { ok: true, title: true, changed: false };
+        w.platform_checked(Ok((song, Meta { raw: Some("A - B".into()), ..Meta::default() })), &c, NOW);
+        assert_eq!(w.next_at, NOW + 3600);
+        w.stream_checked(crate::Outcome { ok: true, title: false, changed: false }, &c, NOW + 100);
+        assert_eq!(w.fails, 0);
+        assert_eq!(w.next_at, NOW + 100 + 180);
+    }
+
+    #[test]
     fn triton_learns_the_mount_that_answered() {
         let c = cfg();
         let t = Candidate { uuid: "t".into(), name: "T".into(), url: "https://playerservices.streamtheworld.com/api/livestream-redirect/JOY_TURKAAC.aac".into() };
         let mut w = Watched::new(&t, 1, &WatchState::default(), &c, NOW);
         let out = crate::Outcome { ok: true, title: true, changed: true };
-        w.platform_checked(Ok((out, Meta { raw: Some("x".into()), ends_at: None, mount: Some("JOY_TURK".into()) })), &c, NOW);
+        w.platform_checked(Ok((out, Meta { raw: Some("x".into()), mount: Some("JOY_TURK".into()), ..Meta::default() })), &c, NOW);
         assert_eq!(w.source, Source::Triton("JOY_TURK".into()));
     }
 
