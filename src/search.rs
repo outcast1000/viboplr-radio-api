@@ -141,6 +141,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finds_stations_by_what_they_play() {
+        let db = db();
+        sql(&db, DATA).await;
+        sql(&db, "INSERT INTO stations (uuid, name, url, fetched_at) VALUES ('s3', 'Three FM', 'http://c', 0);
+                  INSERT INTO plays (uuid, started_at, raw, artist, title, is_song) VALUES
+                    ('s2', 500, 'Daft Punk - Da Funk', 'Daft Punk', 'Da Funk', 1),
+                    ('s3', 600, 'Daft Punk - Digital Love', 'Daft Punk', 'Digital Love', 1),
+                    ('s3', 700, 'Daft Punk - Aerodynamic', 'Daft Punk', 'Aerodynamic', 1);
+                  UPDATE now SET checked_at = 1100 WHERE uuid = 's2';
+                  INSERT INTO now (uuid, raw, artist, title, is_song, since, checked_at) VALUES
+                    ('s3', 'Abba - SOS', 'Abba', 'SOS', 1, 1080, 1100)").await;
+        let q = || fts_query(Some("daft punk"), None, None).unwrap();
+        let (r, capped) = db.search_stations(q(), 1000, true, 5000, 50).await.unwrap();
+        assert!(!capped);
+        // On air first (newest song first), then by latest play.
+        assert_eq!(r.iter().map(|m| m.uuid.as_str()).collect::<Vec<_>>(), ["s2", "s1", "s3"]);
+        assert!(r[0].on_air && r[1].on_air && !r[2].on_air);
+        // An on-air station keeps its history count.
+        assert_eq!((r[0].plays, r[0].last.as_ref().map(|f| f.at)), (1, Some(500)));
+        assert_eq!((r[1].plays, r[1].last.is_none()), (0, true));
+        // A history-only station: its count, latest match, and what it plays now.
+        assert_eq!(r[2].plays, 2);
+        assert_eq!(r[2].last.as_ref().and_then(|f| f.title.as_deref()), Some("Aerodynamic"));
+        assert_eq!(r[2].now.as_ref().and_then(|f| f.title.as_deref()), Some("SOS"));
+        assert_eq!(r[2].name.as_deref(), Some("Three FM"));
+        // A stale now is neither "on air" nor shown as now.
+        let (r, _) = db.search_stations(q(), 1101, true, 5000, 50).await.unwrap();
+        assert_eq!(r.iter().map(|m| (m.uuid.as_str(), m.on_air, m.now.is_some())).collect::<Vec<_>>(), [("s3", false, false), ("s2", false, false)]);
+        // The history cap is reported; the limit cuts stations, not counts.
+        let (r, capped) = db.search_stations(q(), 1000, true, 1, 50).await.unwrap();
+        assert!(capped);
+        assert_eq!(r.iter().map(|m| m.plays).sum::<u32>(), 1);
+        assert_eq!(db.search_stations(q(), 1000, true, 5000, 1).await.unwrap().0.len(), 1);
+    }
+
+    #[tokio::test]
     async fn lists_what_monitored_stations_play() {
         let db = db();
         sql(&db, DATA).await;

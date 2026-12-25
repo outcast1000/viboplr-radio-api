@@ -144,6 +144,18 @@ pub struct Found {
     pub checked_at: i64,
 }
 
+/// A station `search_stations` found: whether it plays a match now, how many
+/// of its plays match (`plays`), the latest of them, and what it plays now.
+#[derive(Debug, Clone)]
+pub struct StationMatch {
+    pub uuid: String,
+    pub name: Option<String>,
+    pub on_air: bool,
+    pub plays: u32,
+    pub last: Option<Found>,
+    pub now: Option<Found>,
+}
+
 fn found_row(r: &rusqlite::Row) -> rusqlite::Result<Found> {
     Ok(Found {
         uuid: r.get(0)?,
@@ -432,6 +444,77 @@ impl Db {
             )?;
             let rows = st.query_map(params![query, seen_since, songs_only, limit], found_row)?;
             rows.collect()
+        })
+        .await
+    }
+
+    /// Stations by what they play, one row per station: the ones playing a
+    /// match now (seen since `seen_since`) first, newest song first, then the
+    /// ones that played one, latest play first. Each carries how many of its
+    /// plays match, its latest matching play, and what it plays now (any song
+    /// seen since `seen_since`, matching or not). History is read newest first
+    /// up to `scan` matching plays (see `search_plays`); the bool says whether
+    /// that cap was reached, so older plays may be uncounted.
+    pub async fn search_stations(&self, query: String, seen_since: i64, songs_only: bool, scan: u32, limit: u32) -> rusqlite::Result<(Vec<StationMatch>, bool)> {
+        self.call(move |c| {
+            let mut out: Vec<StationMatch> = Vec::new();
+            let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let blank = |uuid: &str, name: Option<String>| StationMatch { uuid: uuid.to_string(), name, on_air: false, plays: 0, last: None, now: None };
+
+            let mut st = c.prepare(
+                "SELECT n.uuid, s.name, n.raw, n.artist, n.title, n.is_song, n.since, n.checked_at
+                 FROM now_fts JOIN now n ON n.uuid = now_fts.uuid LEFT JOIN stations s ON s.uuid = n.uuid
+                 WHERE now_fts MATCH ?1 AND n.checked_at >= ?2 AND (?3 = 0 OR n.is_song = 1)
+                 ORDER BY n.since DESC",
+            )?;
+            for f in st.query_map(params![query, seen_since, songs_only], found_row)? {
+                let f = f?;
+                if index.contains_key(&f.uuid) {
+                    continue;
+                }
+                index.insert(f.uuid.clone(), out.len());
+                let mut m = blank(&f.uuid, f.name.clone());
+                m.on_air = true;
+                m.now = Some(f);
+                out.push(m);
+            }
+
+            let mut st = c.prepare(
+                "SELECT p.uuid, s.name, p.raw, p.artist, p.title, p.is_song, p.started_at, 0
+                 FROM plays_fts JOIN plays p ON p.id = plays_fts.rowid LEFT JOIN stations s ON s.uuid = p.uuid
+                 WHERE plays_fts MATCH ?1 AND (?2 = 0 OR p.is_song = 1)
+                 ORDER BY plays_fts.rowid DESC LIMIT ?3",
+            )?;
+            let mut scanned = 0u32;
+            for f in st.query_map(params![query, songs_only, scan], found_row)? {
+                let f = f?;
+                scanned += 1;
+                let i = match index.get(&f.uuid) {
+                    Some(&i) => i,
+                    None => {
+                        index.insert(f.uuid.clone(), out.len());
+                        out.push(blank(&f.uuid, f.name.clone()));
+                        out.len() - 1
+                    }
+                };
+                let m = &mut out[i];
+                m.plays += 1;
+                if m.last.is_none() {
+                    // Newest first: the first one seen is the latest.
+                    m.last = Some(f);
+                }
+            }
+            out.truncate(limit as usize);
+
+            // What the stations found only in history play now.
+            let mut st = c.prepare(
+                "SELECT n.uuid, NULL, n.raw, n.artist, n.title, n.is_song, n.since, n.checked_at
+                 FROM now n WHERE n.uuid = ?1 AND n.checked_at >= ?2 AND n.is_song = 1",
+            )?;
+            for m in out.iter_mut().filter(|m| m.now.is_none()) {
+                m.now = st.query_row(params![m.uuid, seen_since], found_row).optional()?;
+            }
+            Ok((out, scanned >= scan))
         })
         .await
     }

@@ -30,6 +30,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/json/onair", get(on_air))
         .route("/json/search/now", get(search_now))
         .route("/json/search/plays", get(search_plays))
+        .route("/json/search/stations", get(search_stations))
         .route("/json/stats", get(stats))
         .layer(middleware::from_fn_with_state(st.clone(), rate_limit));
     Router::new()
@@ -461,6 +462,41 @@ async fn search_plays(State(st): State<Arc<AppState>>, Query(q): Query<SearchQue
         }))
         .collect();
     ok(json!({ "history_days": st.cfg.history_days, "plays": plays }), 60)
+}
+
+/// Matching plays read from history per search: enough for every station
+/// that played a song this week, few enough to stay a fast, bounded read.
+const STATION_SEARCH_SCAN: u32 = 5000;
+
+/// Stations by what they play, one per station: playing a match now first,
+/// then the ones that played one, latest first. Each says how many of its
+/// plays match, the latest of them, and what it is playing now.
+async fn search_stations(State(st): State<Arc<AppState>>, Query(q): Query<SearchQuery>) -> Response {
+    let query = match q.fts() {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    let within = 2 * st.cfg.tier2_interval.as_secs() as i64;
+    let (found, capped) = match st.db.search_stations(query, now_ts() - within, !q.all.unwrap_or(false), STATION_SEARCH_SCAN, q.limit()).await {
+        Ok(f) => f,
+        Err(e) => return internal(e),
+    };
+    let w = st.watched.read().await;
+    let stations: Vec<Value> = found
+        .iter()
+        .map(|m| {
+            json!({
+                "stationuuid": m.uuid, "name": m.name, "monitored": w.contains_key(&m.uuid),
+                "on_air": m.on_air,
+                "plays": m.plays,
+                "last_played": m.last.as_ref().map(|f| json!({
+                    "raw": f.raw, "artist": f.artist, "title": f.title, "is_song": f.is_song, "started_at": iso(f.at),
+                })),
+                "now": m.now.as_ref().map(found_now_json),
+            })
+        })
+        .collect();
+    ok(json!({ "seen_within_s": within, "history_days": st.cfg.history_days, "plays_complete": !capped, "stations": stations }), 30)
 }
 
 async fn stats(State(st): State<Arc<AppState>>) -> Response {

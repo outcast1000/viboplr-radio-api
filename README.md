@@ -36,6 +36,7 @@ JSON, no key, no account. Please send a descriptive `User-Agent`. Times are ISO 
 | GET | `/json/onair` | Every song the monitored stations are playing now, newest first, with each station's name, logo, stream and tags |
 | GET | `/json/search/now?artist=…&title=…&q=…` | Stations playing a matching song now |
 | GET | `/json/search/plays?artist=…&title=…&q=…&since=…&before=…` | Matching songs from history, newest first |
+| GET | `/json/search/stations?artist=…&title=…&q=…` | Stations playing a matching song now or this week, one per station |
 | GET | `/json/stats` | Service statistics: monitoring, bandwidth, CPU and memory |
 | GET | `/health` | `ok` |
 
@@ -69,6 +70,12 @@ Find stations by what they are playing, or have played:
   intervals, 20 min). It never starts a check.
 - `/json/search/plays` searches the history of monitored stations (7 days). Page back with
   `before`, and limit the period with `since` (ISO 8601 or unix seconds).
+- `/json/search/stations` answers both at once, one row per station: the ones playing a match
+  now first (`on_air: true`, newest song first), then the ones that played one, latest first.
+  Each has `plays` (its matching plays in history), `last_played` (the latest of them) and `now`
+  (what it plays now, any song seen within `seen_within_s`, matching or not). History is read
+  up to 5,000 matching plays, newest first; `plays_complete: false` says the cap was reached
+  and older plays went uncounted.
 - Songs only by default; `all=true` includes non-songs. `limit` is 50 by default and 100 at most.
 - Every result includes the station's `stationuuid` and `name`.
 
@@ -77,6 +84,18 @@ GET /json/search/now?artist=olivia%20dean
 {"seen_within_s":1200,"stations":[{"stationuuid":"960c37c6-…","name":"Cadena 100","monitored":true,
  "now":{"raw":"Olivia Dean - So easy (to fall in love)","artist":"Olivia Dean","title":"So easy (to fall in love)",
         "is_song":true,"since":"2026-12-24T01:03:41Z","checked_at":"2026-12-24T01:04:21Z"}}]}
+```
+
+```json
+GET /json/search/stations?q=daft%20punk
+{"seen_within_s":1200,"history_days":7,"plays_complete":true,"stations":[
+ {"stationuuid":"…","name":"Cadena 100","monitored":true,"on_air":true,"plays":3,
+  "last_played":{"raw":"Daft Punk - Da Funk","artist":"Daft Punk","title":"Da Funk","is_song":true,"started_at":"2026-12-24T22:10:05Z"},
+  "now":{"raw":"Daft Punk - One More Time","artist":"Daft Punk","title":"One More Time","is_song":true,
+         "since":"2026-12-25T09:01:12Z","checked_at":"2026-12-25T09:02:40Z"}},
+ {"stationuuid":"…","name":"Three FM","monitored":true,"on_air":false,"plays":2,
+  "last_played":{"raw":"Daft Punk - Aerodynamic","artist":"Daft Punk","title":"Aerodynamic","is_song":true,"started_at":"2026-12-25T08:20:00Z"},
+  "now":{"raw":"Abba - SOS","artist":"Abba","title":"SOS","is_song":true,"since":"2026-12-25T08:58:00Z","checked_at":"2026-12-25T09:02:10Z"}}]}
 ```
 
 ### Limits

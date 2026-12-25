@@ -197,7 +197,8 @@ confirms or that several clients report. This should not be in the MVP.
 **v0.2**
 - Icecast/Shoutcast status endpoints, which make one request per server
 - Station logo check, cover art lookups
-- ~~`tracks/search`~~ done: `/json/search/now` and `/json/search/plays` (FTS5, #2)
+- ~~`tracks/search`~~ done: `/json/search/now` and `/json/search/plays` (FTS5, #2), and
+  `/json/search/stations` (both per station, with match counts and what each plays now)
 - The Vibo Live Radio plugin uses the API for "Songs heard" and status
 - ~~Shoutcast v1 (`ICY 200 OK` status line) support~~ done with #5
 - ~~Small TCP receive buffer for stream checks~~ done (#5): about −58% stream traffic in the spike
