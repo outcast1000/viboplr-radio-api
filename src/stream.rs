@@ -448,6 +448,7 @@ mod tests {
                         "/icy" => b"HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\nicy-name: Test FM\r\nicy-metaint: 100\r\n\r\n".to_vec(),
                         "/v1" => b"ICY 200 OK\r\ncontent-type: audio/mpeg\r\nicy-metaint: 100\r\n\r\n".to_vec(),
                         "/chunked" => b"HTTP/1.1 200 OK\r\nContent-Type: audio/aac\r\nTransfer-Encoding: chunked\r\nicy-metaint: 100\r\n\r\n".to_vec(),
+                        "/empty-first" | "/empty" => b"HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\nicy-metaint: 100\r\n\r\n".to_vec(),
                         "/plain" => b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n".to_vec(),
                         "/missing" => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
                         "/r1" => b"HTTP/1.1 302 Found\r\nLocation: /icy\r\nContent-Length: 0\r\n\r\n".to_vec(),
@@ -457,6 +458,20 @@ mod tests {
                     match path.as_str() {
                         "/icy" | "/v1" => out.extend(icy_body(100, "Daft Punk - One More Time")),
                         "/chunked" => out.extend(chunked(&icy_body(100, "Daft Punk - One More Time"), 7)),
+                        // An empty first metadata block, then the title (radiojar).
+                        "/empty-first" => {
+                            out.extend([0xAA; 100]);
+                            out.push(0);
+                            out.extend(icy_body(100, "Daft Punk - One More Time"));
+                        }
+                        // Two empty blocks: the title is not looked for any further.
+                        "/empty" => {
+                            out.extend([0xAA; 100]);
+                            out.push(0);
+                            out.extend([0xAA; 100]);
+                            out.push(0);
+                            out.extend(icy_body(100, "Daft Punk - One More Time"));
+                        }
                         "/plain" => out.extend([0xAA; 512]),
                         _ => {}
                     }
@@ -469,7 +484,7 @@ mod tests {
     }
 
     async fn probe(c: &StreamClient, url: &str) -> icy::Probe {
-        icy::probe(c, url, Duration::from_secs(5), 131_072, c.allow_private).await
+        icy::probe(c, url, Duration::from_secs(5), 131_072, c.allow_private, true).await
     }
 
     #[tokio::test]
@@ -485,6 +500,15 @@ mod tests {
         }
         let p = probe(&c, &format!("{base}/icy")).await;
         assert_eq!(p.info.unwrap().icy_name.as_deref(), Some("Test FM"));
+
+        let p = probe(&c, &format!("{base}/empty-first")).await;
+        assert!(p.ok, "{:?}", p.error);
+        assert_eq!(p.title.as_deref(), Some("Daft Punk - One More Time"));
+        let p = probe(&c, &format!("{base}/empty")).await;
+        assert!(p.ok && p.title.is_none(), "{:?} {:?}", p.error, p.title);
+        // Not asked for: the empty first block is the result.
+        let p = icy::probe(&c, &format!("{base}/empty-first"), Duration::from_secs(5), 131_072, true, false).await;
+        assert!(p.ok && p.title.is_none(), "{:?} {:?}", p.error, p.title);
 
         let p = probe(&c, &format!("{base}/plain")).await;
         assert!(p.ok && p.title.is_none());

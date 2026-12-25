@@ -114,9 +114,11 @@ pub struct Outcome {
 /// Checks one station's stream and stores the result. `with_title`: false
 /// when a platform gives its titles (`check_platform`); the check then only
 /// records status and stream details.
-pub async fn check_station(st: &AppState, uuid: &str, name: &str, url: &str, record_play: bool, with_title: bool) -> Outcome {
+/// `second_block`: read one more ICY metadata block when the first is empty
+/// (see `icy::probe`).
+pub async fn check_station(st: &AppState, uuid: &str, name: &str, url: &str, record_play: bool, with_title: bool, second_block: bool) -> Outcome {
     let cfg = &st.cfg;
-    let probe = icy::probe(&st.streams, url, cfg.check_timeout, cfg.max_read_bytes, cfg.allow_private_networks).await;
+    let probe = icy::probe(&st.streams, url, cfg.check_timeout, cfg.max_read_bytes, cfg.allow_private_networks, second_block).await;
     let cleaned = probe.title.as_deref().map(|raw| {
         let icy_name = probe.info.as_ref().and_then(|i| i.icy_name.clone()).unwrap_or_default();
         icy::clean(raw, &[name, &icy_name])

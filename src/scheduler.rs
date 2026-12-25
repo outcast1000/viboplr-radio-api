@@ -80,6 +80,9 @@ pub struct Watched {
     /// platform; `next_at` is then the next platform check.
     pub status_at: i64,
     pub running: bool,
+    /// It has sent a title at some point (the database knows of one, or a
+    /// check since saw one).
+    pub titled: bool,
 }
 
 /// What a due station needs.
@@ -113,6 +116,7 @@ impl Watched {
             platform_fails: 0,
             status_at: now,
             running: false,
+            titled: s.last_title_at.is_some(),
         };
         // Spread the first checks over one interval (at most a tier 1 one).
         let spread = interval(cfg, w.tier(cfg, now)).min(cfg.tier1_interval).as_secs().max(1) as i64;
@@ -146,6 +150,13 @@ impl Watched {
         } else {
             None
         }
+    }
+
+    /// Whether a title check should read one more ICY metadata block after an
+    /// empty one: only for a station that sends titles, so one that never does
+    /// costs no extra traffic.
+    pub fn second_block(&self, cfg: &Config, now: i64) -> bool {
+        self.titled && self.tier(cfg, now) < 3
     }
 
     pub fn tier(&self, cfg: &Config, now: i64) -> u8 {
@@ -221,6 +232,7 @@ impl Watched {
         }
         if out.title {
             self.last_title_at = now;
+            self.titled = true;
         }
     }
 
@@ -429,16 +441,16 @@ pub async fn run(st: Arc<AppState>) {
             rebalanced_at = now;
             rebalance(&st).await;
         }
-        let due: Vec<(String, String, String, Job)> = {
+        let due: Vec<(String, String, String, Job, bool)> = {
             let w = st.watched.read().await;
             let mut due: Vec<_> = w
                 .iter()
-                .filter_map(|(u, x)| x.due(now).map(|job| (x.next_at.min(x.status_at), u.clone(), x.name.clone(), x.url.clone(), job)))
+                .filter_map(|(u, x)| x.due(now).map(|job| (x.next_at.min(x.status_at), u.clone(), x.name.clone(), x.url.clone(), job, x.second_block(&st.cfg, now))))
                 .collect();
             due.sort_by_key(|d| d.0);
-            due.into_iter().map(|(_, u, n, url, job)| (u, n, url, job)).collect()
+            due.into_iter().map(|(_, u, n, url, job, second)| (u, n, url, job, second)).collect()
         };
-        for (uuid, name, url, job) in due {
+        for (uuid, name, url, job, second_block) in due {
             let Ok(permit) = sem.clone().try_acquire_owned() else { break };
             if let Some(x) = st.watched.write().await.get_mut(&uuid) {
                 x.running = true;
@@ -447,7 +459,7 @@ pub async fn run(st: Arc<AppState>) {
             tokio::spawn(async move {
                 match job {
                     Job::Stream { title } => {
-                        let out = crate::check_station(&st, &uuid, &name, &url, true, title).await;
+                        let out = crate::check_station(&st, &uuid, &name, &url, true, title, title && second_block).await;
                         if let Some(x) = st.watched.write().await.get_mut(&uuid) {
                             x.stream_checked(out, &st.cfg, now_ts());
                         }
@@ -529,6 +541,23 @@ mod tests {
         let w = Watched::new(&cand(), 1, &s, &c, NOW);
         assert_eq!(w.tier(&c, NOW), 3);
         assert!(w.next_at >= NOW && w.next_at < NOW + 180);
+    }
+
+    #[test]
+    fn second_block_only_for_stations_that_send_titles() {
+        let c = cfg();
+        // Never sent a title: no extra traffic, also while it is new (tier 1 or 2).
+        let mut w = Watched::new(&cand(), 1, &WatchState::default(), &c, NOW);
+        assert!(w.tier(&c, NOW) < 3 && !w.second_block(&c, NOW));
+        // Its first title turns it on.
+        w.stream_checked(Outcome { ok: true, title: true, changed: true }, &c, NOW + 10);
+        assert!(w.second_block(&c, NOW + 10));
+        // A title known from the database.
+        let s = WatchState { since: Some(NOW - 60), last_title_at: Some(NOW - 60), first_check: Some(NOW - 86_400), checks: 400, checks_3h: 60, fails: 0 };
+        let w = Watched::new(&cand(), 1, &s, &c, NOW);
+        assert!(w.second_block(&c, NOW));
+        // Not in tier 3 (no title for a day, or failing).
+        assert!(!w.second_block(&c, NOW + 2 * 86_400));
     }
 
     #[test]
