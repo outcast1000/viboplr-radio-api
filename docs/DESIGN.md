@@ -134,6 +134,17 @@ server, and asks a server without a page again after a day. First run on the sim
   no ` - `, is a URL, is all digits, or appears on a small blocklist (ads, "Unknown").
   Non-songs update `now` (shown as text) but are not added to history as tracks.
 - Ignore repeats: a new history row only when the cleaned title changes.
+- Other layouts some stations send (#6; checked against the live titles of the top 1,000,
+  where only these changed): `Title by Artist - … on walmradio.com` (split on the last ` by `,
+  only when such a web-address tail follows); RadioMediaset's 9-field
+  `ARTIST~TITLE~ALBUM~YEAR~?~DURATION~START~START~STATION`; form-encoded titles (`+` for
+  spaces, no whitespace), where an artist sent twice in a row is kept once. Virgin Radio
+  Classic Rock's 11-field `~` layout puts the title first and is left as a non-song.
+- An empty first ICY metadata block (radiojar sends them at random) is followed by one more
+  block, when it fits in `MAX_READ_BYTES` and before the timeout. It costs up to one more
+  `icy-metaint` of audio, so only title checks of stations that send titles do it: monitored
+  ones that have had a title and are not in tier 3, and on-demand ones whose last check had a
+  title. Status-only checks never do.
 
 ### 4.3.1 Platform metadata: Zeno.fm and Triton (2026-12-25)
 Same measurement. For stations on these platforms the title comes from the platform's metadata
@@ -264,7 +275,7 @@ confirms or that several clients report. This should not be in the MVP.
 - The Vibo Live Radio plugin uses the API for "Songs heard" and status
 - ~~Shoutcast v1 (`ICY 200 OK` status line) support~~ done with #5
 - ~~Small TCP receive buffer for stream checks~~ done (#5): about −58% stream traffic in the spike
-- Read a second metadata block when the first is empty (radiojar sends empty ones at random)
+- ~~Read a second metadata block when the first is empty~~ done (#6): radiojar sends empty ones at random
 
 **v0.3+**
 - HLS metadata, inferred and community schedules, contributed titles, public daily dumps

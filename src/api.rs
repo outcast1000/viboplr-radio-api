@@ -229,7 +229,9 @@ async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved,
     let Some(station) = station else { return Err(internal("station vanished")) };
 
     st.stats.live_checks.fetch_add(1, Ordering::Relaxed);
-    crate::check_station(st, &uuid, &station.name, &station.url, false, true).await;
+    // A second metadata block only for a station whose last check had a title.
+    let second_block = now.as_ref().is_some_and(|n| n.raw.is_some());
+    crate::check_station(st, &uuid, &station.name, &station.url, false, true, second_block).await;
     let now = st.db.now(uuid.clone()).await.map_err(internal)?;
     Ok(Resolved { station, monitored: false, tier: None, title_source: None, now, source: "live" })
 }

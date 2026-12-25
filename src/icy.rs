@@ -45,14 +45,21 @@ impl Probe {
     }
 }
 
-pub async fn probe(client: &StreamClient, url: &str, timeout: Duration, max_read: usize, allow_private: bool) -> Probe {
+/// `second_block`: when the first metadata block is empty, read the next one
+/// too (radiojar sends empty ones at random). It costs up to one more
+/// `icy-metaint` of audio, so callers ask for it only for stations that send
+/// titles.
+pub async fn probe(client: &StreamClient, url: &str, timeout: Duration, max_read: usize, allow_private: bool, second_block: bool) -> Probe {
     let parsed = match Url::parse(url) {
         Ok(u) if url_allowed(&u, allow_private) => u,
         Ok(_) => return Probe::fail("address not allowed", None, None),
         Err(_) => return Probe::fail("invalid url", None, None),
     };
     let received = AtomicU64::new(0);
-    let mut p = match tokio::time::timeout(timeout, probe_inner(client, parsed, max_read, &received)).await {
+    // A second metadata block is only worth waiting for until just before the
+    // timeout: the first one is a valid (empty) result.
+    let second_by = tokio::time::Instant::now() + timeout.saturating_sub(Duration::from_millis(250));
+    let mut p = match tokio::time::timeout(timeout, probe_inner(client, parsed, max_read, second_block.then_some(second_by), &received)).await {
         Ok(p) => p,
         Err(_) => Probe::fail("timeout", None, None),
     };
@@ -60,7 +67,7 @@ pub async fn probe(client: &StreamClient, url: &str, timeout: Duration, max_read
     p
 }
 
-async fn probe_inner(client: &StreamClient, url: Url, max_read: usize, received: &AtomicU64) -> Probe {
+async fn probe_inner(client: &StreamClient, url: Url, max_read: usize, second_by: Option<tokio::time::Instant>, received: &AtomicU64) -> Probe {
     let is_hls = url.path().to_ascii_lowercase().ends_with(".m3u8");
     let start = Instant::now();
     let mut resp = match client.get(url, received).await {
@@ -88,21 +95,43 @@ async fn probe_inner(client: &StreamClient, url: Url, max_read: usize, received:
     info.kind = "icy".into();
     let metaint = metaint as usize;
 
+    let done = |info, title| Probe { ok: true, http_status: Some(status), ttfb_ms: ttfb, error: None, info: Some(info), title, bytes: 0 };
+
+    // `at` is the offset of the metadata block's length byte. After an empty
+    // first block, read the next one too when asked (`second_by`) and when it
+    // fits in `max_read`.
     let mut buf: Vec<u8> = Vec::with_capacity(metaint + 1024);
+    let mut at = metaint;
+    let mut second = false;
     loop {
-        if buf.len() > metaint {
-            let len = buf[metaint] as usize * 16;
-            if buf.len() >= metaint + 1 + len {
-                let title = parse_stream_title(&decode(&buf[metaint + 1..metaint + 1 + len]));
-                return Probe { ok: true, http_status: Some(status), ttfb_ms: ttfb, error: None, info: Some(info), title, bytes: 0 };
+        if buf.len() > at {
+            let len = buf[at] as usize * 16;
+            if buf.len() >= at + 1 + len {
+                if len == 0 && !second && second_by.is_some() && at + 1 + metaint < max_read {
+                    second = true;
+                    at += 1 + metaint;
+                    continue;
+                }
+                return done(info, parse_stream_title(&decode(&buf[at + 1..at + 1 + len])));
             }
         }
+        // While waiting for the second block, the first (empty) one is a result.
         if buf.len() > max_read {
-            return Probe::fail("metadata not found", Some(status), ttfb);
+            return if second { done(info, None) } else { Probe::fail("metadata not found", Some(status), ttfb) };
         }
-        match resp.chunk(received).await {
+        let chunk = if let (true, Some(by)) = (second, second_by) {
+            match tokio::time::timeout_at(by, resp.chunk(received)).await {
+                Ok(c) => c,
+                Err(_) => return done(info, None),
+            }
+        } else {
+            resp.chunk(received).await
+        };
+        match chunk {
             Ok(Some(c)) => buf.extend_from_slice(&c),
+            Ok(None) if second => return done(info, None),
             Ok(None) => return Probe::fail("stream ended", Some(status), ttfb),
+            Err(_) if second => return done(info, None),
             Err(e) => return Probe::fail(e.short(), Some(status), ttfb),
         }
     }
@@ -251,6 +280,87 @@ fn strip_web_addresses(raw: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Decodes a form-encoded title (`Ella+Henderson+-+Alibi`): `+` is a space and
+/// `%XX` a byte. Only for titles that have a `+` and no whitespace, so a real
+/// "C+C" in a title with spaces is left alone.
+fn form_decoded(raw: &str) -> Option<String> {
+    if !raw.contains('+') || raw.contains(char::is_whitespace) {
+        return None;
+    }
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+            (b'+', ..) => out.push(b' '),
+            (b'%', Some(h), Some(l)) => {
+                out.push(h << 4 | l);
+                i += 2;
+            }
+            (c, ..) => out.push(c),
+        }
+        i += 1;
+    }
+    Some(decode(&out))
+}
+
+/// "Ella Henderson, RudimentalElla Henderson, Rudimental": the same text twice
+/// with nothing between (a station bug), as one copy.
+fn undoubled(s: &str) -> &str {
+    let half = s.len() / 2;
+    if s.len().is_multiple_of(2) && half > 0 && s.is_char_boundary(half) && s[..half] == s[half..] {
+        &s[..half]
+    } else {
+        s
+    }
+}
+
+/// `ARTIST~TITLE~ALBUM~YEAR~?~DURATION~START~START~STATION` (RadioMediaset:
+/// Radio 105, Virgin Radio Italy): artist and title from the first two fields.
+/// Only this layout: Virgin Radio Classic Rock sends 11 fields with the title
+/// first, so the order can't be told from the separators alone.
+fn tilde_fields(raw: &str) -> Option<(String, String)> {
+    let f: Vec<&str> = raw.split('~').collect();
+    if f.len() != 9 || f[5].is_empty() || !f[5].bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (a, t) = (f[0].trim(), f[1].trim());
+    (!a.is_empty() && !t.is_empty()).then(|| (a.to_string(), t.to_string()))
+}
+
+/// Words before " by " that credit someone other than a performer:
+/// "Hosted by DJ Mike" is not a song called "Hosted".
+const CREDITS: &[&str] = &["hosted", "presented", "mixed", "powered", "brought to you", "produced", "sponsored", "selected", "curated", "programmed", "streamed", "made", "music"];
+
+/// "Joy to the World by Natalie Grant - Christmas Vinyl on walmradio.com": a
+/// last ` - ` part of the form "… on <web address>", after a "Title by
+/// Artist", is the station's promotion. Returns the "Title by Artist".
+fn without_promo_tail(song: &str) -> Option<&str> {
+    let (i, sep) = SEPARATORS[..3].iter().filter_map(|s| song.rfind(s).map(|i| (i, *s))).max()?;
+    let (head, tail) = (song[..i].trim(), &song[i + sep.len()..]);
+    let (_, address) = tail.rsplit_once(" on ")?;
+    if !is_web_address(address) || has_web_address(head) || SEPARATORS.iter().any(|s| head.contains(s)) {
+        return None;
+    }
+    let (title, artist) = head.rsplit_once(" by ")?;
+    let title = title.trim().to_lowercase();
+    let credit = CREDITS.iter().any(|w| title == *w || title.ends_with(&format!(" {w}")));
+    (!title.is_empty() && !artist.trim().is_empty() && !credit).then_some(head)
+}
+
+/// "Eska ROCK: Artist - Title": the station's name as a label, removed.
+fn without_label<'a>(s: &'a str, names: &[&str]) -> &'a str {
+    let mut s = s;
+    for n in names {
+        let n = n.trim();
+        if n.chars().count() >= 4 && s.len() > n.len() + 1 && s.is_char_boundary(n.len()) && s[..n.len()].eq_ignore_ascii_case(n) && s[n.len()..].starts_with(':') {
+            s = s[n.len() + 1..].trim();
+        }
+    }
+    s
+}
+
 /// Splits `Artist - Title` and decides whether this is a song or something else
 /// (the station's name, an ad, an id, a URL...). `names` are the station's
 /// name and its `icy-name`.
@@ -261,20 +371,33 @@ pub fn clean(raw: &str, names: &[&str]) -> Cleaned {
     if raw.is_empty() {
         return not_song(None);
     }
+    // Other layouts some stations send, turned into the usual one. `raw` is
+    // kept as received.
+    let decoded = form_decoded(raw);
+    // Each field gets the cleanup a whole title gets: web addresses, label.
+    let fields = tilde_fields(raw).map(|(a, t)| (without_label(&strip_web_addresses(&a), names).to_string(), strip_web_addresses(&t)));
+    let text = match (&fields, &decoded) {
+        (Some((a, t)), _) => format!("{a} - {t}"),
+        (None, Some(d)) => d.clone(),
+        (None, None) => raw.to_string(),
+    };
     // Web addresses around a song are decoration; a title that still mentions
-    // one is the station talking about itself.
-    let mut song = strip_web_addresses(raw);
-    if song.is_empty() || has_web_address(&song) {
-        return not_song(Some(raw.to_string()));
-    }
-    // "Eska ROCK: Artist - Title": the station's name as a label.
-    for n in names {
-        let n = n.trim();
-        if n.chars().count() >= 4 && song.len() > n.len() + 1 && song.is_char_boundary(n.len()) && song[..n.len()].eq_ignore_ascii_case(n) && song[n.len()..].starts_with(':') {
-            song = song[n.len() + 1..].trim().to_string();
+    // one is the station talking about itself, unless it only follows a song.
+    let mut song = strip_web_addresses(&text);
+    let mut title_by_artist = false;
+    if has_web_address(&song) {
+        match without_promo_tail(&song) {
+            Some(head) if fields.is_none() => {
+                title_by_artist = true;
+                song = head.to_string();
+            }
+            _ => return not_song(Some(raw.to_string())),
         }
     }
-    let song = song.as_str();
+    if song.is_empty() || fields.as_ref().is_some_and(|(a, t)| a.is_empty() || t.is_empty() || has_web_address(a) || has_web_address(t)) {
+        return not_song(Some(raw.to_string()));
+    }
+    let song = without_label(&song, names);
     let lower = song.to_lowercase();
     if song.chars().all(|c| !c.is_alphabetic()) {
         return not_song(Some(raw.to_string()));
@@ -296,11 +419,18 @@ pub fn clean(raw: &str, names: &[&str]) -> Cleaned {
             return not_song(Some(raw.to_string()));
         }
     }
-    let split = SEPARATORS[..4].iter().find_map(|sep| song.split_once(sep));
+    let split = match &fields {
+        Some((a, t)) => Some((a.as_str(), t.as_str())),
+        None if title_by_artist => song.rsplit_once(" by ").map(|(t, a)| (a, t)),
+        None => SEPARATORS[..4].iter().find_map(|sep| song.split_once(sep)),
+    };
     let Some((a, t)) = split else {
         return not_song(Some(raw.to_string()));
     };
-    let (a, t) = (a.trim(), t.trim());
+    let (mut a, t) = (a.trim(), t.trim());
+    if decoded.is_some() {
+        a = undoubled(a);
+    }
     if a.is_empty() || t.is_empty() || a.eq_ignore_ascii_case(t) || a.chars().all(|c| !c.is_alphabetic()) && t.chars().all(|c| !c.is_alphabetic()) {
         return not_song(Some(raw.to_string()));
     }
@@ -372,13 +502,19 @@ mod tests {
     #[test]
     fn web_addresses_are_not_songs() {
         // Seen on radio.viboplr.com, 2026-12-24 (issue #1).
-        not_song("Song of India by Enoch Light & The Light Brigade - Classic Vinyl on walmradio.com", &["Classic Vinyl HD", ""]);
+        not_song("Tony DJ - Ascolta su radioarmisa.com", &[]);
         not_song("walmradio.com", &[]);
         not_song("Listen on myradio.fm/app", &[]);
         not_song("Best hits - radio.co.uk", &[]);
         not_song("Tracklist: https://dancewave.online/", &[]);
         not_song("radiovanya.ru", &[]);
         not_song("Mix by audio-joiner.com", &[]);
+        // Credits, not songs (code review).
+        not_song("Hosted by DJ Mike - Listen on myradio.net", &[]);
+        not_song("The Morning Show presented by Anna - Live on myradio.fm", &[]);
+        not_song("Powered by Icecast - mystation.fm", &[]);
+        // The promotion must read "… on <web address>".
+        not_song("Song of India by Enoch Light - visit walmradio.com today", &[]);
         not_song("www.example.org", &[]);
     }
 
@@ -416,5 +552,69 @@ mod tests {
         song("Robbie Williams - Mr.Bojangles", &[]);
         song("Faith Hill - Where Are You Christmas [Request #173]", &["Christmas Hits Radio NL", ""]);
         song("Moloko, Boris Dlugosch, Michael Lange - Sing It Back (Boris Musical Mix) (Edit)", &["Radio Armisa", ""]);
+    }
+
+    #[test]
+    fn title_by_artist_before_a_promotion() {
+        // Seen on radio.viboplr.com, 2026-12-24 (issue #6).
+        let names = ["Christmas Vinyl HD", ""];
+        assert_eq!(song("Joy to the World by Natalie Grant - Christmas Vinyl on walmradio.com", &names), ("Natalie Grant".into(), "Joy to the World".into()));
+        assert_eq!(song("The First Noel by Percy Faith - Christmas Vinyl on walmradio.com", &names), ("Percy Faith".into(), "The First Noel".into()));
+        let names = ["Classic Vinyl HD", ""];
+        assert_eq!(song("Song of India by Enoch Light & The Light Brigade - Classic Vinyl on walmradio.com", &names), ("Enoch Light & The Light Brigade".into(), "Song of India".into()));
+        assert_eq!(song("Auf Wiedersehen, My Dear by Mitch Miller & The Gang - Classic Vinyl on walmradio.com", &names), ("Mitch Miller & The Gang".into(), "Auf Wiedersehen, My Dear".into()));
+        // The last " by " separates the artist.
+        assert_eq!(song("Stand by Me by Ben E. King - Classic Vinyl on walmradio.com", &names), ("Ben E. King".into(), "Stand by Me".into()));
+        // Only after a "Title by Artist": seen on radio.viboplr.com, 2026-12-25.
+        not_song("Addliss - FRISKY | In Between - Addliss | FRISKY.fm for track titles and to stream this mix", &["Frisky", ""]);
+        not_song("Faith Hill - Breathe - Listen on myradio.net", &[]);
+        // Without the promotion, " by " is part of the title, not a separator.
+        not_song("Stand by Me", &[]);
+        not_song("Mix by audio-joiner.com", &[]);
+        not_song("Best hits by radio.co.uk - Listen on radio.co.uk", &[]);
+    }
+
+    #[test]
+    fn tilde_separated_fields() {
+        // Seen on radio.viboplr.com, 2026-12-24 (issue #6). Left in capitals as sent.
+        let raw = "GAZZELLE~OGNI VOLTA CHE SEI QUI~~2026~~186~2026-12-24T01:39:43~2026-12-24T01:39:43~Radio 105";
+        assert_eq!(song(raw, &["Radio 105 Network", ""]), ("GAZZELLE".into(), "OGNI VOLTA CHE SEI QUI".into()));
+        let raw = "WHO~PINBALL WIZARD~TOMMY~1969~~174~2026-12-24T01:40:18~2026-12-24T01:40:18~Virgin Radio";
+        assert_eq!(song(raw, &["Virgin Radio Italy", ""]), ("WHO".into(), "PINBALL WIZARD".into()));
+        // Empty fields, too few fields, the station as the artist.
+        not_song("~~~2026~~186~2026-12-24T01:39:43~2026-12-24T01:39:43~Radio 105", &[]);
+        not_song("A~B~C", &[]);
+        // Seen on radio.viboplr.com, 2026-12-25: another layout, title first. Left alone.
+        not_song("Watching The Wheels~John Lennon~~1981~~206~2026-12-25T21:08:36~2026-12-25T21:10:09~Virgin Radio Classic Rock~93.25~74542f54-d562-4ab3-bbe9-5fc57fab3c40", &["Virgin Radio Classic Rock", ""]);
+        not_song("~OASIS (KNEBWORTH 1996) PT.3~SPECIALE~0~~2443~2026-12-25T22:03:58~2026-12-25T22:03:58~Virgin Radio", &["Virgin Radio Italy", ""]);
+        not_song("RADIO 105~SPOT~~~~30~2026-12-24T01:39:43~2026-12-24T01:39:43~Radio 105", &["Radio 105", ""]);
+        // Fields are cleaned like titles (code review).
+        let raw = "WHO~PINBALL WIZARD (www.radio105.net)~TOMMY~1969~~174~2026-12-24T01:40:18~2026-12-24T01:40:18~Virgin Radio";
+        assert_eq!(song(raw, &[]), ("WHO".into(), "PINBALL WIZARD".into()));
+        let raw = "Radio 105: GAZZELLE~OGNI VOLTA CHE SEI QUI~~2026~~186~2026-12-24T01:39:43~2026-12-24T01:39:43~Radio 105";
+        assert_eq!(song(raw, &["Radio 105", ""]), ("GAZZELLE".into(), "OGNI VOLTA CHE SEI QUI".into()));
+        not_song("www.radio105.net~SPOT~~~~30~2026-12-24T01:39:43~2026-12-24T01:39:43~Radio 105", &[]);
+        // " ~ " with spaces is still a plain separator.
+        assert_eq!(song("Faith Hill ~ Breathe", &[]), ("Faith Hill".into(), "Breathe".into()));
+    }
+
+    #[test]
+    fn form_encoded_titles() {
+        // Seen on radio.viboplr.com, 2026-12-24 (issue #6): the artist is sent twice.
+        let raw = "Ella+Henderson,+RudimentalElla+Henderson,+Rudimental+-+Alibi+(feat.+Rudimental)";
+        assert_eq!(song(raw, &[]), ("Ella Henderson, Rudimental".into(), "Alibi (feat. Rudimental)".into()));
+        assert_eq!(song("Sigur+R%C3%B3s+-+Hopp%C3%ADpolla", &[]), ("Sigur Rós".into(), "Hoppípolla".into()));
+        // A "+" in a title with spaces is a real "+".
+        assert_eq!(song("C+C Music Factory - Gonna Make You Sweat", &[]).0, "C+C Music Factory");
+        not_song("Top+40+Hits", &[]);
+        assert_eq!(clean(raw, &[]).title.as_deref(), Some("Alibi (feat. Rudimental)"));
+    }
+
+    #[test]
+    fn undoubles_only_exact_repeats() {
+        assert_eq!(undoubled("ABBAABBA"), "ABBA");
+        assert_eq!(undoubled("ABBA"), "ABBA");
+        assert_eq!(undoubled("Duran Duran"), "Duran Duran");
+        assert_eq!(undoubled(""), "");
     }
 }
