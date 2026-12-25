@@ -150,8 +150,20 @@ Triton's disagreements are timing (its data runs ahead of the stream), and 7 of 
 had a title where ICY had none. Triton reports each track's start and duration, so the next
 check is 10 s after the song should end (at least 60 s, at most the tier interval): short
 songs are no longer missed. A track that ended over 2 minutes ago means an ad break or talk:
-no title. Triton also returns the last N tracks, the album and cover art; history is not
-backfilled, since plays must be inserted in time order (§7).
+no title.
+
+**Album and cover art (#7).** Triton tracks carry `track_album_name` and `track_cover_url`.
+They go into `track_art`, keyed by the cleaned artist and title (case-insensitive for ASCII),
+so any station playing the same song shows them, ICY ones included. Only http(s) URLs, never
+fetched; an "album" without letters (programme segments send IDs and timestamps) is dropped.
+`now` and history objects carry `album` and `art_url`. Rows go when no play in history can
+refer to them (`HISTORY_DAYS`).
+
+**History is not backfilled (#7).** Triton also returns the last N tracks. Measured after the
+deploy (2026-12-25): Triton stations recorded 95 of their last 97 tracks, and both misses came
+from a scheduling bug, since fixed: a platform station whose stream recovered stayed on tier 3's
+hourly title checks. Backfilling would insert plays out of time order, which history search
+relies on (§7), for almost no gain.
 
 On the simulated set, platforms take 104 stations (56 Zeno, 48 Triton) off stream checks, so
 the same budget monitors ~690 stations instead of ~600. Platform responses averaged ~340 B.
@@ -245,7 +257,7 @@ confirms or that several clients report. This should not be in the MVP.
 **v0.2**
 - ~~Icecast/Shoutcast status endpoints~~ done (2026-12-25) for listener counts (§4.2)
 - ~~Platform metadata~~ done (2026-12-25): Zeno.fm and Triton titles, song-end scheduling (§4.3.1)
-- Triton album and cover art, and its history to fill gaps (#7)
+- ~~Triton album and cover art~~ done (#7); Triton history backfill not needed (§4.3.1)
 - Station logo check, cover art lookups
 - ~~`tracks/search`~~ done: `/json/search/now` and `/json/search/plays` (FTS5, #2), and
   `/json/search/stations` (both per station, with match counts and what each plays now)

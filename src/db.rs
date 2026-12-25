@@ -66,6 +66,18 @@ CREATE TABLE IF NOT EXISTS checks (
 );
 CREATE INDEX IF NOT EXISTS checks_station ON checks(uuid, at DESC);
 CREATE INDEX IF NOT EXISTS checks_at ON checks(at);
+-- Album and cover art per song, from platforms that send them (Triton).
+-- Keyed by the cleaned artist and title, so any station playing the song
+-- shows them. URLs only; images are never fetched or stored.
+CREATE TABLE IF NOT EXISTS track_art (
+    artist TEXT NOT NULL COLLATE NOCASE,
+    title TEXT NOT NULL COLLATE NOCASE,
+    album TEXT,
+    art_url TEXT,
+    source TEXT NOT NULL,
+    seen_at INTEGER NOT NULL,
+    PRIMARY KEY (artist, title)
+) WITHOUT ROWID;
 -- Listener counts from stream servers' status pages (listeners.rs).
 CREATE TABLE IF NOT EXISTS listeners (
     uuid TEXT PRIMARY KEY,
@@ -142,6 +154,8 @@ pub struct Now {
     pub is_song: bool,
     pub since: i64,
     pub checked_at: i64,
+    pub album: Option<String>,
+    pub art_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -151,6 +165,8 @@ pub struct Play {
     pub artist: Option<String>,
     pub title: Option<String>,
     pub is_song: bool,
+    pub album: Option<String>,
+    pub art_url: Option<String>,
 }
 
 /// A search result: a play or a now playing row, with its station.
@@ -166,6 +182,8 @@ pub struct Found {
     pub at: i64,
     /// `now.checked_at`; 0 for plays.
     pub checked_at: i64,
+    pub album: Option<String>,
+    pub art_url: Option<String>,
 }
 
 /// A station `search_stations` found: whether it plays a match now, how many
@@ -190,6 +208,8 @@ fn found_row(r: &rusqlite::Row) -> rusqlite::Result<Found> {
         is_song: r.get(5)?,
         at: r.get(6)?,
         checked_at: r.get(7)?,
+        album: r.get(8)?,
+        art_url: r.get(9)?,
     })
 }
 
@@ -449,6 +469,20 @@ impl Db {
         .await
     }
 
+    /// Remembers a song's album and cover art.
+    pub async fn save_art(&self, artist: String, title: String, album: Option<String>, art_url: Option<String>, source: &'static str, now: i64) -> rusqlite::Result<()> {
+        self.call(move |c| {
+            c.execute(
+                "INSERT INTO track_art (artist, title, album, art_url, source, seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(artist, title) DO UPDATE SET album = COALESCE(excluded.album, album),
+                   art_url = COALESCE(excluded.art_url, art_url), source = excluded.source, seen_at = excluded.seen_at",
+                params![artist, title, album, art_url, source, now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn save_listeners(&self, counts: Vec<crate::listeners::Count>, now: i64) -> rusqlite::Result<()> {
         self.call(move |c| {
             let tx = c.transaction()?;
@@ -479,12 +513,21 @@ impl Db {
     pub async fn history(&self, uuid: String, limit: u32, before: Option<i64>, songs_only: bool) -> rusqlite::Result<Vec<Play>> {
         self.call(move |c| {
             let mut st = c.prepare(
-                "SELECT started_at, raw, artist, title, is_song FROM plays
-                 WHERE uuid = ?1 AND started_at < ?2 AND (?3 = 0 OR is_song = 1)
-                 ORDER BY started_at DESC LIMIT ?4",
+                "SELECT p.started_at, p.raw, p.artist, p.title, p.is_song, a.album, a.art_url FROM plays p
+                 LEFT JOIN track_art a ON a.artist = p.artist AND a.title = p.title
+                 WHERE p.uuid = ?1 AND p.started_at < ?2 AND (?3 = 0 OR p.is_song = 1)
+                 ORDER BY p.started_at DESC LIMIT ?4",
             )?;
             let rows = st.query_map(params![uuid, before.unwrap_or(i64::MAX), songs_only, limit], |r| {
-                Ok(Play { started_at: r.get(0)?, raw: r.get(1)?, artist: r.get(2)?, title: r.get(3)?, is_song: r.get(4)? })
+                Ok(Play {
+                    started_at: r.get(0)?,
+                    raw: r.get(1)?,
+                    artist: r.get(2)?,
+                    title: r.get(3)?,
+                    is_song: r.get(4)?,
+                    album: r.get(5)?,
+                    art_url: r.get(6)?,
+                })
             })?;
             rows.collect()
         })
@@ -517,8 +560,9 @@ impl Db {
                 None => 0,
             };
             let mut st = c.prepare(
-                "SELECT p.uuid, s.name, p.raw, p.artist, p.title, p.is_song, p.started_at, 0
+                "SELECT p.uuid, s.name, p.raw, p.artist, p.title, p.is_song, p.started_at, 0, a.album, a.art_url
                  FROM plays_fts JOIN plays p ON p.id = plays_fts.rowid LEFT JOIN stations s ON s.uuid = p.uuid
+                 LEFT JOIN track_art a ON a.artist = p.artist AND a.title = p.title
                  WHERE plays_fts MATCH ?1 AND plays_fts.rowid < ?2 AND plays_fts.rowid >= ?3
                    AND p.started_at < ?4 AND p.started_at >= ?5 AND (?6 = 0 OR p.is_song = 1)
                  ORDER BY plays_fts.rowid DESC LIMIT ?7",
@@ -537,8 +581,9 @@ impl Db {
     pub async fn search_now(&self, query: String, seen_since: i64, songs_only: bool, limit: u32) -> rusqlite::Result<Vec<Found>> {
         self.call(move |c| {
             let mut st = c.prepare(
-                "SELECT n.uuid, s.name, n.raw, n.artist, n.title, n.is_song, n.since, n.checked_at
+                "SELECT n.uuid, s.name, n.raw, n.artist, n.title, n.is_song, n.since, n.checked_at, a.album, a.art_url
                  FROM now_fts JOIN now n ON n.uuid = now_fts.uuid LEFT JOIN stations s ON s.uuid = n.uuid
+                 LEFT JOIN track_art a ON a.artist = n.artist AND a.title = n.title
                  WHERE now_fts MATCH ?1 AND n.checked_at >= ?2 AND (?3 = 0 OR n.is_song = 1)
                  ORDER BY n.since DESC LIMIT ?4",
             )?;
@@ -562,8 +607,9 @@ impl Db {
             let blank = |uuid: &str, name: Option<String>| StationMatch { uuid: uuid.to_string(), name, on_air: false, plays: 0, last: None, now: None };
 
             let mut st = c.prepare(
-                "SELECT n.uuid, s.name, n.raw, n.artist, n.title, n.is_song, n.since, n.checked_at
+                "SELECT n.uuid, s.name, n.raw, n.artist, n.title, n.is_song, n.since, n.checked_at, a.album, a.art_url
                  FROM now_fts JOIN now n ON n.uuid = now_fts.uuid LEFT JOIN stations s ON s.uuid = n.uuid
+                 LEFT JOIN track_art a ON a.artist = n.artist AND a.title = n.title
                  WHERE now_fts MATCH ?1 AND n.checked_at >= ?2 AND (?3 = 0 OR n.is_song = 1)
                  ORDER BY n.since DESC",
             )?;
@@ -580,8 +626,9 @@ impl Db {
             }
 
             let mut st = c.prepare(
-                "SELECT p.uuid, s.name, p.raw, p.artist, p.title, p.is_song, p.started_at, 0
+                "SELECT p.uuid, s.name, p.raw, p.artist, p.title, p.is_song, p.started_at, 0, a.album, a.art_url
                  FROM plays_fts JOIN plays p ON p.id = plays_fts.rowid LEFT JOIN stations s ON s.uuid = p.uuid
+                 LEFT JOIN track_art a ON a.artist = p.artist AND a.title = p.title
                  WHERE plays_fts MATCH ?1 AND (?2 = 0 OR p.is_song = 1)
                  ORDER BY plays_fts.rowid DESC LIMIT ?3",
             )?;
@@ -608,8 +655,8 @@ impl Db {
 
             // What the stations found only in history play now.
             let mut st = c.prepare(
-                "SELECT n.uuid, NULL, n.raw, n.artist, n.title, n.is_song, n.since, n.checked_at
-                 FROM now n WHERE n.uuid = ?1 AND n.checked_at >= ?2 AND n.is_song = 1",
+                "SELECT n.uuid, NULL, n.raw, n.artist, n.title, n.is_song, n.since, n.checked_at, a.album, a.art_url
+                 FROM now n LEFT JOIN track_art a ON a.artist = n.artist AND a.title = n.title WHERE n.uuid = ?1 AND n.checked_at >= ?2 AND n.is_song = 1",
             )?;
             for m in out.iter_mut().filter(|m| m.now.is_none()) {
                 m.now = st.query_row(params![m.uuid, seen_since], found_row).optional()?;
@@ -625,8 +672,8 @@ impl Db {
         self.call(move |c| {
             let cols = STATION_COLS.split(", ").map(|col| format!("s.{col}")).collect::<Vec<_>>().join(", ");
             let mut st = c.prepare(&format!(
-                "SELECT {cols}, n.uuid, s.name, n.raw, n.artist, n.title, n.is_song, n.since, n.checked_at
-                 FROM stations s JOIN now n ON n.uuid = s.uuid
+                "SELECT {cols}, n.uuid, s.name, n.raw, n.artist, n.title, n.is_song, n.since, n.checked_at, a.album, a.art_url
+                 FROM stations s JOIN now n ON n.uuid = s.uuid LEFT JOIN track_art a ON a.artist = n.artist AND a.title = n.title
                  WHERE s.top_rank IS NOT NULL AND n.is_song = 1 AND n.checked_at >= ?1
                  ORDER BY n.since DESC"
             ))?;
@@ -641,6 +688,8 @@ impl Db {
                     is_song: r.get(16)?,
                     at: r.get(17)?,
                     checked_at: r.get(18)?,
+                    album: r.get(19)?,
+                    art_url: r.get(20)?,
                 };
                 Ok((station, f))
             })?;
@@ -694,6 +743,8 @@ impl Db {
             c.execute("DELETE FROM now WHERE checked_at < ?1 AND uuid NOT IN (SELECT uuid FROM stations WHERE top_rank IS NOT NULL)", [old])?;
             c.execute("DELETE FROM stream_info WHERE updated_at < ?1 AND uuid NOT IN (SELECT uuid FROM stations WHERE top_rank IS NOT NULL)", [old])?;
             c.execute("DELETE FROM stations WHERE fetched_at < ?1 AND top_rank IS NULL", [old])?;
+            // Art for songs no play in history refers to any more.
+            c.execute("DELETE FROM track_art WHERE seen_at < ?1", [now - history_days as i64 * 86_400])?;
             // Counts older than a day aren't "now" any more.
             c.execute("DELETE FROM listeners WHERE updated_at < ?1", [now - 86_400])?;
             c.execute_batch("PRAGMA optimize;")?;
@@ -704,9 +755,23 @@ impl Db {
 }
 
 fn now_row(c: &Connection, uuid: &str) -> rusqlite::Result<Option<Now>> {
-    c.query_row("SELECT raw, artist, title, is_song, since, checked_at FROM now WHERE uuid = ?1", [uuid], |r| {
-        Ok(Now { raw: r.get(0)?, artist: r.get(1)?, title: r.get(2)?, is_song: r.get(3)?, since: r.get(4)?, checked_at: r.get(5)? })
-    })
+    c.query_row(
+        "SELECT n.raw, n.artist, n.title, n.is_song, n.since, n.checked_at, a.album, a.art_url
+         FROM now n LEFT JOIN track_art a ON a.artist = n.artist AND a.title = n.title WHERE n.uuid = ?1",
+        [uuid],
+        |r| {
+            Ok(Now {
+                raw: r.get(0)?,
+                artist: r.get(1)?,
+                title: r.get(2)?,
+                is_song: r.get(3)?,
+                since: r.get(4)?,
+                checked_at: r.get(5)?,
+                album: r.get(6)?,
+                art_url: r.get(7)?,
+            })
+        },
+    )
     .optional()
 }
 
@@ -734,4 +799,41 @@ mod tests {
         assert_eq!(s["silent"], WatchState { since: Some(50), last_title_at: Some(40), first_check: Some(10), checks: 5, checks_3h: 1, fails: 3 });
         assert_eq!(s["new"], WatchState::default());
     }
+
+    #[tokio::test]
+    async fn joins_art_to_songs_by_artist_and_title() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|c| {
+            c.execute_batch(
+                "INSERT INTO stations (uuid, name, url, top_rank, fetched_at) VALUES ('t', 'Triton FM', 'http://a', 1, 0), ('i', 'Icy FM', 'http://b', 2, 0);
+                 INSERT INTO now (uuid, raw, artist, title, is_song, since, checked_at) VALUES
+                   ('t', 'Niran Ünsal - Haktan', 'Niran Ünsal', 'Haktan', 1, 100, 100),
+                   ('i', 'NIRAN ÜNSAL - haktan', 'NIRAN ÜNSAL', 'haktan', 1, 100, 100);
+                 INSERT INTO plays (uuid, started_at, raw, artist, title, is_song) VALUES
+                   ('t', 100, 'Niran Ünsal - Haktan', 'Niran Ünsal', 'Haktan', 1),
+                   ('t', 50, 'Other - Song', 'Other', 'Song', 1);",
+            )
+        })
+        .await
+        .unwrap();
+        db.save_art("Niran Ünsal".into(), "Haktan".into(), Some("Haktan".into()), Some("https://x/a.jpg".into()), "triton", 100).await.unwrap();
+        // A later update without art keeps what we had.
+        db.save_art("Niran Ünsal".into(), "Haktan".into(), None, None, "triton", 200).await.unwrap();
+
+        let n = db.now("t".into()).await.unwrap().unwrap();
+        assert_eq!((n.album.as_deref(), n.art_url.as_deref()), (Some("Haktan"), Some("https://x/a.jpg")));
+        let h = db.history("t".into(), 10, None, false).await.unwrap();
+        assert_eq!(h.iter().map(|p| p.art_url.as_deref()).collect::<Vec<_>>(), [Some("https://x/a.jpg"), None]);
+        let q = crate::search::fts_query(Some("ünsal"), None, None).unwrap();
+        assert!(db.search_plays(q.clone(), None, None, true, 10).await.unwrap().iter().all(|f| f.art_url.is_some()));
+        let found = db.search_now(q, 0, true, 10).await.unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|f| f.album.as_deref() == Some("Haktan")));
+        assert!(db.on_air(0).await.unwrap().iter().all(|(_, f)| f.art_url.is_some()));
+        // Another station's casing matches too. NOCASE folds ASCII letters
+        // only; here "Ü" is the same in both, so only ASCII letters differ.
+        let n = db.now("i".into()).await.unwrap().unwrap();
+        assert_eq!(n.art_url.as_deref(), Some("https://x/a.jpg"));
+    }
+
 }

@@ -74,6 +74,7 @@ fn now_json(n: &Option<Now>) -> Value {
         None => Value::Null,
         Some(n) => json!({
             "raw": n.raw, "artist": n.artist, "title": n.title, "is_song": n.is_song,
+            "album": n.album, "art_url": n.art_url,
             "since": iso(n.since), "checked_at": iso(n.checked_at),
         }),
     }
@@ -316,7 +317,10 @@ async fn history(State(st): State<Arc<AppState>>, Path(uuid): Path<String>, Quer
     };
     let plays: Vec<Value> = plays
         .iter()
-        .map(|p| json!({ "started_at": iso(p.started_at), "raw": p.raw, "artist": p.artist, "title": p.title, "is_song": p.is_song }))
+        .map(|p| json!({
+            "started_at": iso(p.started_at), "raw": p.raw, "artist": p.artist, "title": p.title, "is_song": p.is_song,
+            "album": p.album, "art_url": p.art_url,
+        }))
         .collect();
     ok(json!({ "stationuuid": uuid, "monitored": monitored, "history_days": st.cfg.history_days, "plays": plays }), 60)
 }
@@ -404,6 +408,7 @@ fn time_param(name: &str, v: Option<&str>) -> Result<Option<i64>, Response> {
 fn found_now_json(f: &Found) -> Value {
     json!({
         "raw": f.raw, "artist": f.artist, "title": f.title, "is_song": f.is_song,
+        "album": f.album, "art_url": f.art_url,
         "since": iso(f.at), "checked_at": iso(f.checked_at),
     })
 }
@@ -470,6 +475,7 @@ async fn search_plays(State(st): State<Arc<AppState>>, Query(q): Query<SearchQue
         .map(|f| json!({
             "stationuuid": f.uuid, "name": f.name, "monitored": w.contains_key(&f.uuid),
             "started_at": iso(f.at), "raw": f.raw, "artist": f.artist, "title": f.title, "is_song": f.is_song,
+            "album": f.album, "art_url": f.art_url,
         }))
         .collect();
     ok(json!({ "history_days": st.cfg.history_days, "plays": plays }), 60)
@@ -502,6 +508,7 @@ async fn search_stations(State(st): State<Arc<AppState>>, Query(q): Query<Search
                 "plays": m.plays,
                 "last_played": m.last.as_ref().map(|f| json!({
                     "raw": f.raw, "artist": f.artist, "title": f.title, "is_song": f.is_song, "started_at": iso(f.at),
+                    "album": f.album, "art_url": f.art_url,
                 })),
                 "now": m.now.as_ref().map(found_now_json),
             })

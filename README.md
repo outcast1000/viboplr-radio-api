@@ -24,7 +24,9 @@ Live at **https://radio.viboplr.com**. A single Rust binary (~9 MB, ~20 MB RAM) 
 - Stations on **Zeno.fm** and **Triton (StreamTheWorld)** get their titles from the platform's
   own metadata service, a few hundred bytes instead of a piece of the stream; Triton's are
   checked again right after the current song ends. Their stream is checked hourly for status.
-  `title_source` in `/json/stations/{uuid}` is `icy`, `zeno` or `triton`.
+  `title_source` in `/json/stations/{uuid}` is `icy`, `zeno` or `triton`. Triton also sends the
+  album and cover art: `album` and `art_url` in `now` and history objects (`null` when unknown;
+  any station playing the same song gets them).
 - **Listener counts** come hourly from the status pages of Icecast and Shoutcast v2 servers that
   publish one (`listeners` in `/json/stations/{uuid}`, `null` otherwise).
 - **Any other station** is checked when someone asks for it. The answer is cached for **180 s**.

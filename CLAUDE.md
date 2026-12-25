@@ -87,7 +87,8 @@ Modules:
   `src/index.html`, compiled in with `include_str!`.
 - `db.rs`: one `rusqlite::Connection` behind a `Mutex`. Every query runs in `spawn_blocking`
   through `Db::call`. Follow that pattern; never touch the connection from async code directly.
-  The schema is the `SCHEMA` constant (WAL, `CREATE TABLE IF NOT EXISTS`). There are no
+  `track_art` (album and cover art by artist + title, from Triton) is joined into every query
+  that returns songs. The schema is the `SCHEMA` constant (WAL, `CREATE TABLE IF NOT EXISTS`). There are no
   migrations, so a change to an existing table needs explicit handling for databases already in
   production.
 - `search.rs`: turns `artist`/`title`/`q` into an FTS5 query from words only, so client input

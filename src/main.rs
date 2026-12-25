@@ -144,6 +144,13 @@ pub async fn check_platform(st: &AppState, uuid: &str, name: &str, src: &platfor
     tracing::debug!(uuid, source = src.name(), ?res, bytes, "platform checked");
     let meta = res?;
     let cleaned = meta.raw.as_deref().map(|raw| icy::clean(raw, &[name]));
+    if let Some(cl) = cleaned.as_ref().filter(|c| c.is_song)
+        && let (Some(artist), Some(title)) = (&cl.artist, &cl.title)
+        && (meta.album.is_some() || meta.art_url.is_some())
+        && let Err(e) = st.db.save_art(artist.clone(), title.clone(), meta.album.clone(), meta.art_url.clone(), src.name(), now_ts()).await
+    {
+        tracing::error!("saving art for {uuid}: {e}");
+    }
     let changed = st.db.save_title(uuid.to_string(), meta.raw.clone(), cleaned, record_play, now_ts()).await.map_err(|e| {
         tracing::error!("saving title for {uuid}: {e}");
         "database error".to_string()

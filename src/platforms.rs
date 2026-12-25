@@ -43,6 +43,9 @@ pub struct Meta {
     pub ends_at: Option<i64>,
     /// The mount that answered, when it differs from the one asked for.
     pub mount: Option<String>,
+    pub album: Option<String>,
+    /// Cover art: an http(s) URL as the platform gives it, never fetched.
+    pub art_url: Option<String>,
 }
 
 fn safe_mount(s: &str) -> Option<String> {
@@ -189,7 +192,15 @@ fn triton_track(xml: &str, now: i64) -> Option<Meta> {
         (Some(a), Some(t)) => Some(format!("{a} - {t}")),
         (a, t) => a.or(t),
     };
-    Some(Meta { raw: raw.map(|r| r.chars().take(300).collect()), ends_at, mount: None })
+    let art_url = prop("track_cover_url").filter(|u| u.len() <= 500 && Url::parse(u).is_ok_and(|u| matches!(u.scheme(), "http" | "https")));
+    Some(Meta {
+        raw: raw.map(|r| r.chars().take(300).collect()),
+        ends_at,
+        mount: None,
+        // Programme segments carry IDs and timestamps here ("1798156800000").
+        album: prop("track_album_name").filter(|a| a.chars().any(char::is_alphabetic)).map(|a| a.chars().take(300).collect()),
+        art_url,
+    })
 }
 
 fn xml_unescape(s: &str) -> String {
@@ -225,13 +236,20 @@ mod tests {
         assert_eq!(zeno_event(b"retry:1000\n"), None);
     }
 
-    const TRITON: &str = r#"<?xml version="1.0" encoding="UTF-8"?><nowplaying-info-list><nowplaying-info mountName="JOY_TURK" timestamp="1798155376" type="track"><property name="cue_time_duration"><![CDATA[347000]]></property><property name="cue_time_start"><![CDATA[1798155376000]]></property><property name="cue_title"><![CDATA[Haktan ]]></property><property name="track_album_name"><![CDATA[Haktan]]></property><property name="track_artist_name"><![CDATA[Niran Ünsal &amp; Co]]></property><property name="track_id"><![CDATA[184611]]></property></nowplaying-info></nowplaying-info-list>"#;
+    const TRITON: &str = r#"<?xml version="1.0" encoding="UTF-8"?><nowplaying-info-list><nowplaying-info mountName="JOY_TURK" timestamp="1798155376" type="track"><property name="cue_time_duration"><![CDATA[347000]]></property><property name="cue_time_start"><![CDATA[1798155376000]]></property><property name="cue_title"><![CDATA[Haktan ]]></property><property name="track_album_name"><![CDATA[Haktan]]></property><property name="track_artist_name"><![CDATA[Niran Ünsal &amp; Co]]></property><property name="track_cover_url"><![CDATA[https://mediacdns.karnaval.com/media/album_media/224/albumcover_400x400/album_media_224_01.jpg?v=180413072600]]></property><property name="track_id"><![CDATA[184611]]></property></nowplaying-info></nowplaying-info-list>"#;
 
     #[test]
     fn parses_triton_tracks() {
         let m = triton_track(TRITON, 1_798_155_400).unwrap();
         assert_eq!(m.raw.as_deref(), Some("Niran Ünsal & Co - Haktan"));
         assert_eq!(m.ends_at, Some(1_798_155_376 + 347));
+        assert_eq!(m.album.as_deref(), Some("Haktan"));
+        assert_eq!(m.art_url.as_deref(), Some("https://mediacdns.karnaval.com/media/album_media/224/albumcover_400x400/album_media_224_01.jpg?v=180413072600"));
+        let segment = TRITON.replace("<![CDATA[Haktan]]></property><property name=\"track_artist", "<![CDATA[1798156800000]]></property><property name=\"track_artist");
+        assert_eq!(triton_track(&segment, 1_798_155_400).unwrap().album, None, "no letters: not an album");
+        // Only web URLs.
+        let bad = TRITON.replace("https://mediacdns.karnaval.com", "javascript:alert(1)//");
+        assert_eq!(triton_track(&bad, 1_798_155_400).unwrap().art_url, None);
         // Long over: nothing is "now".
         assert_eq!(triton_track(TRITON, 1_798_155_376 + 347 + 600).unwrap(), Meta::default());
         assert_eq!(triton_track("<nowplaying-info-list></nowplaying-info-list>", 0), None);
