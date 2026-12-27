@@ -14,6 +14,9 @@
 //! Tier 3 stations cost little, so the budget they free goes to stations
 //! further down the list.
 //!
+//! A stream listed more than once is monitored once (`dupes.rs`): the
+//! candidate checked for it takes the rank of its best listed duplicate.
+//!
 //! Stations on a platform with its own metadata endpoint (`platforms.rs`)
 //! get their titles from it on the same tiers, or as soon as the current
 //! song ends when the platform says when that is. Their stream is checked
@@ -378,13 +381,13 @@ pub async fn rebalance(st: &Arc<AppState>) {
     };
     let next: Vec<(usize, Candidate)> = {
         let cands = st.candidates.read().await;
+        let same = st.same_stream.read().unwrap_or_else(|e| e.into_inner()).clone();
         let w = st.watched.read().await;
-        cands
-            .iter()
-            .enumerate()
+        crate::dupes::effective(&cands, &same)
+            .into_iter()
             .filter(|(_, c)| !w.contains_key(&c.uuid) && !excluded.contains(&c.uuid))
             .take(want.min(ADMIT_LOOKUP_MAX))
-            .map(|(i, c)| (i + 1, c.clone()))
+            .map(|(rank, c)| (rank, c.clone()))
             .collect()
     };
     if next.is_empty() {
@@ -437,7 +440,11 @@ async fn admit_pinned(st: &Arc<AppState>, pinned: &HashMap<String, Candidate>, n
             return;
         }
     };
-    let ranks: HashMap<String, usize> = st.candidates.read().await.iter().enumerate().map(|(i, c)| (c.uuid.clone(), i + 1)).collect();
+    let ranks: HashMap<String, usize> = {
+        let cands = st.candidates.read().await;
+        let same = st.same_stream.read().unwrap_or_else(|e| e.into_inner()).clone();
+        crate::dupes::effective(&cands, &same).into_iter().map(|(r, c)| (c.uuid.clone(), r)).collect()
+    };
     let mut w = st.watched.write().await;
     for c in missing {
         // Rank 0: pinned from outside the top list.
@@ -476,14 +483,30 @@ pub async fn refresh_top(st: &Arc<AppState>, force: bool) {
     };
 
     let cands: Vec<Candidate> = stations.into_iter().map(|s| Candidate { uuid: s.uuid, name: s.name, url: s.url }).collect();
+    // The same stream listed more than once: check one of each (dupes.rs).
+    let groups = crate::dupes::groups(&cands);
+    let evidence = match st.db.stream_evidence(groups.iter().flatten().cloned().collect()).await {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::error!("reading stream evidence: {e}");
+            HashMap::new()
+        }
+    };
+    let watched_now: std::collections::HashSet<String> = st.watched.read().await.keys().cloned().collect();
+    let same = crate::dupes::pick(&groups, &evidence, &watched_now);
     {
         let mut w = st.watched.write().await;
-        let ranks: HashMap<&str, (usize, &Candidate)> = cands.iter().enumerate().map(|(i, c)| (c.uuid.as_str(), (i + 1, c))).collect();
+        let ranks: HashMap<&str, (usize, &Candidate)> = crate::dupes::effective(&cands, &same).into_iter().map(|(r, c)| (c.uuid.as_str(), (r, c))).collect();
         let pinned: std::collections::HashSet<String> = st.overrides().pinned.keys().cloned().collect();
+        let names: HashMap<&str, &str> = cands.iter().map(|c| (c.uuid.as_str(), c.name.as_str())).collect();
         w.retain(|u, x| {
             let keep = ranks.contains_key(u.as_str()) || pinned.contains(u);
             if !keep {
-                st.ops.event(u, &x.name, "dropped", "left the top list");
+                let why = match same.get(u) {
+                    Some(k) => format!("same stream as {}", names.get(k.as_str()).copied().unwrap_or(k)),
+                    None => "left the top list".to_string(),
+                };
+                st.ops.event(u, &x.name, "dropped", why);
             }
             keep
         });
@@ -494,7 +517,8 @@ pub async fn refresh_top(st: &Arc<AppState>, force: bool) {
             }
         }
     }
-    tracing::info!("{} candidate stations", cands.len());
+    tracing::info!("{} candidate stations, {} of them duplicates of others ({} streams listed more than once)", cands.len(), same.len(), groups.len());
+    *st.same_stream.write().unwrap_or_else(|e| e.into_inner()) = same;
     *st.candidates.write().await = cands;
     rebalance(st).await;
 }

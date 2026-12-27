@@ -2,6 +2,7 @@ mod admin;
 mod api;
 mod config;
 mod db;
+mod dupes;
 mod icy;
 mod listeners;
 mod metrics;
@@ -61,6 +62,9 @@ pub struct AppState {
     pub limiter: Limiter,
     /// Radio Browser's top list, in rank order: the stations we may monitor.
     pub candidates: RwLock<Vec<Candidate>>,
+    /// Duplicate candidates (`dupes.rs`): uuid -> the candidate checked for
+    /// the same stream. Rebuilt with the top list.
+    pub same_stream: std::sync::RwLock<HashMap<String, String>>,
     /// The candidates monitored now (see `scheduler::rebalance`).
     pub watched: RwLock<HashMap<String, Watched>>,
     pub stats: Stats,
@@ -78,6 +82,12 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// The uuid whose data answers for this one: the candidate checked for
+    /// the same stream when this is a duplicate, otherwise the uuid itself.
+    pub fn stream_of(&self, uuid: &str) -> String {
+        self.same_stream.read().unwrap_or_else(|e| e.into_inner()).get(uuid).cloned().unwrap_or_else(|| uuid.to_string())
+    }
+
     pub fn overrides(&self) -> std::sync::RwLockReadGuard<'_, overrides::Overrides> {
         self.overrides.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -258,6 +268,7 @@ async fn main() {
         platforms: platforms::client(&cfg),
         limiter: Limiter::new(cfg.rate_per_ip_per_min, cfg.ondemand_per_ip_per_min, cfg.ondemand_global_per_min, cfg.ban_after_rejects, cfg.ban_window, cfg.ban_duration),
         candidates: RwLock::new(Vec::new()),
+        same_stream: std::sync::RwLock::new(HashMap::new()),
         watched: RwLock::new(HashMap::new()),
         stats: Stats::default(),
         started: Instant::now(),

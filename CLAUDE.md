@@ -130,6 +130,11 @@ Modules:
   loaded at start, held in `AppState::overrides` (a std `RwLock`; never hold it across `.await`).
   `rebalance` and `refresh_top` apply them, `AppState::classify` passes the blocklist to
   `icy::classify`, and `prune` keeps pinned stations' rows.
+- `dupes.rs`: candidates with the same stream (`stream_key`: host, port, path with Shoutcast's
+  default-stream aliases folded, query only when it holds a URL) are monitored once. `refresh_top`
+  picks one per group (`pick`: titles, ICY, already monitored, rank) into `AppState::same_stream`;
+  `effective` gives `rebalance` the candidates in rank order with duplicates replaced. The API reads
+  a duplicate's data from that uuid (`api.rs::answering`) and reports `same_stream_as`.
 - `listeners.rs`: hourly listener counts from Icecast `/status-json.xsl` and Shoutcast v2
   `/stats?json=1`, one request per server, through `stream.rs` (same address checks). Which
   servers have a page is kept in `AppState::servers`; others are asked again after a day.

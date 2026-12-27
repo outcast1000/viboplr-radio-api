@@ -65,7 +65,8 @@ function time(ts) {
 }
 
 function pill(text, cls, title) { return el('span', { class: `pill ${cls || ''}`, title }, text); }
-function tierPill(w) {
+function tierPill(w, sameAs) {
+  if (!w && sameAs) return el('a', { href: `#/station/${sameAs.uuid}`, title: `Same stream as ${sameAs.name}: answered from its checks` }, pill(`same stream as #${sameAs.rank ?? '–'}`, 't1'));
   if (!w) return pill('not monitored', '');
   return pill(w.tier === 3 ? `tier 3 · ${w.tier3_reason}` : `tier ${w.tier}`, `t${w.tier}`);
 }
@@ -154,7 +155,7 @@ views.overview = { every: 15, title: 'Overview', async render(root) {
       card('Monitoring', el('div', { class: 'big' }, `${num(s.monitored)} `, el('span', { class: 'muted small' }, `of ${num(s.candidates)} candidates`)), tierBar,
         el('div', { class: 'legend' }, t.map((n, i) => el('span', {}, el('span', { class: 'dot', style: `background:var(--t${i + 1})` }), `tier ${i + 1}: ${num(n)}`))),
         el('div', { class: 'small muted' }, 'Title sources: ', Object.entries(s.title_sources || {}).map(([k, v]) => `${k} ${v}`).join(' · ')),
-        el('div', { class: 'small muted' }, `Pinned ${d.overrides.pinned} · excluded ${d.overrides.excluded}`)),
+        el('div', { class: 'small muted' }, `Pinned ${d.overrides.pinned} · excluded ${d.overrides.excluded} · duplicates merged ${s.duplicate_candidates}`)),
       card('Check budget', el('div', { class: 'big' }, num(used), el('span', { class: 'muted small' }, ` / ${budget ? num(budget) : '∞'} per hour expected`)), budgetBar,
         kv([['Checks last hour', num(s.checks_last_hour)], ['Budget from', d.overrides.budget !== null ? 'admin override' : 'config'], ['Intervals', `${dur(s.tier1_interval_s)} / ${dur(s.tier2_interval_s)} / ${dur(s.tier3_interval_s)}`]])),
       card('Bandwidth', el('div', { class: 'big' }, `${b.last_hour_mbit_s} `, el('span', { class: 'muted small' }, 'Mbit/s')),
@@ -192,7 +193,7 @@ views.stations = { every: 30, title: 'Stations', async render(root, first) {
       el('h1', {}, 'Stations'),
       el('div', { class: 'toolbar' },
         el('input', { type: 'search', placeholder: 'Name, uuid or title…', value: stFilter.q, oninput: set('q') }),
-        el('select', { onchange: set('status') }, [['all', 'All candidates'], ['watched', 'Monitored'], ['unwatched', 'Not monitored'], ['t1', 'Tier 1'], ['t2', 'Tier 2'], ['t3', 'Tier 3 (all)'], ['t3fail', 'Tier 3: failing'], ['t3title', 'Tier 3: no title'], ['down', 'Last check failed'], ['pin', 'Pinned'], ['exclude', 'Excluded']].map(([v, l]) => opt(v, l, stFilter.status))),
+        el('select', { onchange: set('status') }, [['all', 'All candidates'], ['watched', 'Monitored'], ['unwatched', 'Not monitored'], ['t1', 'Tier 1'], ['t2', 'Tier 2'], ['t3', 'Tier 3 (all)'], ['t3fail', 'Tier 3: failing'], ['t3title', 'Tier 3: no title'], ['down', 'Last check failed'], ['pin', 'Pinned'], ['exclude', 'Excluded'], ['dup', 'Duplicates']].map(([v, l]) => opt(v, l, stFilter.status))),
         el('select', { onchange: set('source') }, [['', 'Any title source'], ['icy', 'ICY'], ['zeno', 'Zeno.fm'], ['triton', 'Triton']].map(([v, l]) => opt(v, l, stFilter.source))),
         el('select', { onchange: set('kind') }, [['', 'Any stream kind'], ['icy', 'icy'], ['no-icy', 'no-icy'], ['hls', 'hls'], ['none', 'unknown']].map(([v, l]) => opt(v, l, stFilter.kind))),
         el('span', { class: 'muted', id: 'st-count' })),
@@ -207,7 +208,7 @@ views.stations = { every: 30, title: 'Stations', async render(root, first) {
     }
     const st = {
       all: true, watched: !!w, unwatched: !w, t1: w && w.tier === 1, t2: w && w.tier === 2, t3: w && w.tier === 3,
-      t3fail: w && w.tier3_reason === 'failing', t3title: w && w.tier3_reason === 'no title', down: r.last_ok === false, pin: s.mode === 'pin', exclude: s.mode === 'exclude',
+      t3fail: w && w.tier3_reason === 'failing', t3title: w && w.tier3_reason === 'no title', down: r.last_ok === false, pin: s.mode === 'pin', exclude: s.mode === 'exclude', dup: !!s.same_as,
     }[f.status];
     if (!st) return false;
     const src = w ? w.source : s.platform;
@@ -233,7 +234,7 @@ views.stations = { every: 30, title: 'Stations', async render(root, first) {
       tb.append(el('tr', { class: 'link', onclick: () => { location.hash = `#/station/${s.uuid}`; } },
         el('td', { class: 'num' }, s.rank ?? '–'),
         el('td', {}, el('a', { href: `#/station/${s.uuid}` }, s.name), ' ', modePill(s.mode)),
-        el('td', {}, tierPill(w)),
+        el('td', {}, tierPill(w, s.same_as)),
         el('td', {}, w ? w.source : el('span', { class: 'muted' }, s.platform)),
         el('td', {}, r.kind || '–'),
         el('td', {}, r.last_check_at ? [okPill(r.last_ok, r.last_error), ' ', el('span', { class: 'muted small' }, sinceTs(r.last_check_at))] : '–'),
@@ -266,6 +267,10 @@ views.station = { every: 30, title: 'Station', async render(root, first, uuid) {
       s.homepage ? [' · ', el('a', { href: s.homepage, target: '_blank', rel: 'noopener noreferrer' }, 'homepage')] : null,
       ' · ', el('a', { href: `/json/stations/${uuid}`, target: '_blank' }, 'public JSON'),
       s.countrycode ? ` · ${s.countrycode}` : null, s.tags ? ` · ${s.tags}` : null),
+    d.same_as ? el('p', { class: 'card' }, 'Radio Browser lists this stream again as ', stationLink(d.same_as.uuid, d.same_as.name),
+      '. Only that one is checked; the API answers for this station from its data.') : null,
+    d.duplicates.length ? el('p', { class: 'card' }, 'Also listed in Radio Browser as ', d.duplicates.map((x, i) => [i ? ', ' : '', stationLink(x.uuid, x.name)]),
+      '. Those are answered from this station\'s checks.') : null,
     el('div', { class: 'actions' }, btnProbe, btnCheck,
       d.mode === 'pin' ? el('button', { onclick: setMode('none') }, 'Unpin') : el('button', { onclick: setMode('pin') }, 'Pin (always monitor)'),
       d.mode === 'exclude' ? el('button', { onclick: setMode('none') }, 'Include again') : el('button', { class: 'danger', onclick: setMode('exclude') }, 'Exclude (never monitor)')),

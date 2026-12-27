@@ -187,6 +187,16 @@ struct Resolved {
     now: Option<Now>,
     /// monitor | cache | live | stale | unavailable
     source: &'static str,
+    /// The uuid whose checks answer for this station: another candidate with
+    /// the same stream (`dupes.rs`), or the station itself.
+    data: String,
+}
+
+/// The uuid to read a station's monitoring data from: the candidate checked
+/// for its stream when it is a duplicate of a monitored one, else itself.
+fn answering(st: &AppState, watched: &std::collections::HashMap<String, crate::scheduler::Watched>, uuid: &str) -> String {
+    let data = st.stream_of(uuid);
+    if data != uuid && watched.contains_key(&data) { data } else { uuid.to_string() }
 }
 
 async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved, Response> {
@@ -196,15 +206,20 @@ async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved,
     let uuid = uuid.to_ascii_lowercase();
     let t = now_ts();
 
-    let (tier, title_source) = match st.watched.read().await.get(&uuid) {
-        Some(w) => (Some(w.tier(&st.cfg, t)), Some(w.source.name())),
-        None => (None, None),
+    let (data, tier, title_source) = {
+        let w = st.watched.read().await;
+        let data = answering(st, &w, &uuid);
+        match w.get(&data) {
+            Some(x) => (data, Some(x.tier(&st.cfg, t)), Some(x.source.name())),
+            None => (data, None, None),
+        }
     };
     if tier.is_some() {
+        // The station's own details; what it plays from the stream checked.
         let station = st.db.station(uuid.clone()).await.map_err(internal)?;
-        let now = st.db.now(uuid.clone()).await.map_err(internal)?;
+        let now = st.db.now(data.clone()).await.map_err(internal)?;
         if let Some(station) = station {
-            return Ok(Resolved { station, monitored: true, tier, title_source, now, source: "monitor" });
+            return Ok(Resolved { station, monitored: true, tier, title_source, now, source: "monitor", data });
         }
     }
 
@@ -217,7 +232,7 @@ async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved,
     let mut now = st.db.now(uuid.clone()).await.map_err(internal)?;
     let fresh = |n: &Option<Now>| n.as_ref().is_some_and(|n| t - n.checked_at < cache);
     if let (Some(s), true) = (&station, fresh(&now)) {
-        return Ok(Resolved { station: s.clone(), monitored: false, tier: None, title_source: None, now, source: "cache" });
+        return Ok(Resolved { station: s.clone(), monitored: false, tier: None, title_source: None, now, source: "cache", data: uuid.clone() });
     }
 
     // One live check per station at a time; others wait and get its result.
@@ -226,7 +241,7 @@ async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved,
     station = st.db.station(uuid.clone()).await.map_err(internal)?;
     now = st.db.now(uuid.clone()).await.map_err(internal)?;
     if let (Some(s), true) = (&station, fresh(&now)) {
-        return Ok(Resolved { station: s.clone(), monitored: false, tier: None, title_source: None, now, source: "cache" });
+        return Ok(Resolved { station: s.clone(), monitored: false, tier: None, title_source: None, now, source: "cache", data: uuid.clone() });
     }
 
     // Budget: per IP first, then service-wide.
@@ -238,7 +253,7 @@ async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved,
     if let Some(retry) = denied {
         st.stats.live_denied.fetch_add(1, Ordering::Relaxed);
         return match station {
-            Some(s) => Ok(Resolved { station: s, monitored: false, tier: None, title_source: None, source: if now.is_some() { "stale" } else { "unavailable" }, now }),
+            Some(s) => Ok(Resolved { station: s, monitored: false, tier: None, title_source: None, source: if now.is_some() { "stale" } else { "unavailable" }, now, data: uuid.clone() }),
             None => Err(err(StatusCode::SERVICE_UNAVAILABLE, "this station is not monitored and the live check budget is used up; try again later", Some(retry))),
         };
     }
@@ -268,7 +283,7 @@ async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved,
     let second_block = now.as_ref().is_some_and(|n| n.raw.is_some());
     crate::check_station(st, &uuid, &station.name, &station.url, false, true, second_block).await;
     let now = st.db.now(uuid.clone()).await.map_err(internal)?;
-    Ok(Resolved { station, monitored: false, tier: None, title_source: None, now, source: "live" })
+    Ok(Resolved { station, monitored: false, tier: None, title_source: None, now, source: "live", data: uuid })
 }
 
 // ---------- handlers ----------
@@ -281,7 +296,7 @@ async fn station(State(st): State<Arc<AppState>>, Extension(ClientIp(ip)): Exten
         Err(e) => return e,
     };
     let t = now_ts();
-    let u = r.station.uuid.clone();
+    let u = r.data.clone();
     let (stream, checks, uptime, listeners) = match (
         st.db.stream_info(u.clone()).await,
         st.db.last_checks(u.clone(), 1).await,
@@ -299,6 +314,8 @@ async fn station(State(st): State<Arc<AppState>>, Extension(ClientIp(ip)): Exten
     o.insert("title_source".into(), json!(r.title_source.unwrap_or("icy")));
     o.insert("now".into(), now_json(&r.now));
     o.insert("now_source".into(), json!(r.source));
+    // Listed again in Radio Browser: answered from the stream checked for it.
+    o.insert("same_stream_as".into(), json!((r.data != r.station.uuid).then_some(&r.data)));
     o.insert("stream".into(), stream.unwrap_or(Value::Null));
     o.insert("status".into(), json!({
         "online": last.map(|c| c.ok),
@@ -350,9 +367,14 @@ async fn history(State(st): State<Arc<AppState>>, Path(uuid): Path<String>, Quer
         Some(Some(t)) => Some(t),
         None => None,
     };
-    let monitored = st.watched.read().await.contains_key(&uuid);
+    let (data, monitored) = {
+        let w = st.watched.read().await;
+        let data = answering(&st, &w, &uuid);
+        let m = w.contains_key(&data);
+        (data, m)
+    };
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let plays = match st.db.history(uuid.clone(), limit, before, !q.all.unwrap_or(false)).await {
+    let plays = match st.db.history(data, limit, before, !q.all.unwrap_or(false)).await {
         Ok(p) => p,
         Err(e) => return internal(e),
     };
@@ -372,8 +394,13 @@ async fn status(State(st): State<Arc<AppState>>, Path(uuid): Path<String>) -> Re
     }
     let uuid = uuid.to_ascii_lowercase();
     let t = now_ts();
-    let tier = st.watched.read().await.get(&uuid).map(|w| w.tier(&st.cfg, t));
-    let (checks, uptime) = match (st.db.last_checks(uuid.clone(), 20).await, st.db.uptime(uuid.clone(), t).await) {
+    let (data, tier) = {
+        let w = st.watched.read().await;
+        let data = answering(&st, &w, &uuid);
+        let tier = w.get(&data).map(|x| x.tier(&st.cfg, t));
+        (data, tier)
+    };
+    let (checks, uptime) = match (st.db.last_checks(data.clone(), 20).await, st.db.uptime(data, t).await) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return internal(e),
     };
@@ -404,14 +431,20 @@ async fn now_batch(State(st): State<Arc<AppState>>, Query(q): Query<BatchQuery>)
     if let Some(bad) = uuids.iter().find(|u| !valid_uuid(u)) {
         return err(StatusCode::BAD_REQUEST, &format!("invalid station uuid: {bad}"), None);
     }
-    let rows = match st.db.now_many(uuids).await {
-        Ok(r) => r,
-        Err(e) => return internal(e),
+    // Duplicates of a monitored stream: what it plays, under their own name.
+    let data: Vec<String> = {
+        let w = st.watched.read().await;
+        uuids.iter().map(|u| answering(&st, &w, u)).collect()
+    };
+    let (rows, streams) = match (st.db.now_many(uuids.clone()).await, st.db.now_many(data.clone()).await) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return internal(e),
     };
     let w = st.watched.read().await;
     let out: Vec<Value> = rows
         .iter()
-        .map(|(u, name, n)| json!({ "stationuuid": u, "name": name, "monitored": w.contains_key(u), "now": now_json(n) }))
+        .zip(streams.iter().zip(&data))
+        .map(|((u, name, _), ((_, _, n), d))| json!({ "stationuuid": u, "name": name, "monitored": w.contains_key(d), "now": now_json(n) }))
         .collect();
     ok(Value::Array(out), 30)
 }
@@ -616,7 +649,7 @@ pub(crate) async fn stats_json(st: &Arc<AppState>) -> Result<Value, Response> {
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_s": uptime,
         "monitored": tier1 + tier2 + tier3, "tier1": tier1, "tier2": tier2, "tier3": tier3,
-        "candidates": candidates, "title_sources": sched.sources,
+        "candidates": candidates, "duplicate_candidates": st.same_stream.read().unwrap_or_else(|e| e.into_inner()).len(), "title_sources": sched.sources,
         "servers_with_status_page": st.servers.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|s| s.kind.is_some()).count(),
         "platform_checks": s.platform_checks.load(Ordering::Relaxed),
         "check_budget_per_h": st.check_budget(), "expected_checks_per_h": sched.checks_per_h.round(),

@@ -773,6 +773,26 @@ impl Db {
         .await
     }
 
+    /// What is known of these stations' streams, to choose which of a group
+    /// of duplicates to check (`dupes::pick`).
+    pub async fn stream_evidence(&self, uuids: Vec<String>) -> rusqlite::Result<HashMap<String, crate::dupes::Evidence>> {
+        self.call(move |c| {
+            let mut titled = c.prepare(
+                "SELECT EXISTS (SELECT 1 FROM plays WHERE uuid = ?1 AND is_song = 1) OR EXISTS (SELECT 1 FROM now WHERE uuid = ?1 AND is_song = 1)",
+            )?;
+            let mut info = c.prepare("SELECT json FROM stream_info WHERE uuid = ?1")?;
+            let mut out = HashMap::with_capacity(uuids.len());
+            for u in uuids {
+                let t: bool = titled.query_row([&u], |r| r.get(0))?;
+                let json: Option<String> = info.query_row([&u], |r| r.get(0)).optional()?;
+                let icy = json.and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok()).is_some_and(|v| v["kind"] == "icy");
+                out.insert(u, crate::dupes::Evidence { titled: t, icy });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     // ---------- admin pages ----------
 
     /// Everything `overrides.rs` keeps. A pinned station whose details are

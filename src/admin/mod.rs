@@ -229,12 +229,18 @@ async fn stations(State(st): State<Arc<AppState>>) -> ApiResult {
     let known: std::collections::HashSet<String> = list.iter().map(|(_, c)| c.uuid.clone()).collect();
     list.extend(pinned.values().filter(|c| !known.contains(&c.uuid)).map(|c| (None, c.clone())));
     let rows = st.db.admin_rows(list.iter().map(|(_, c)| c.uuid.clone()).collect(), t).await.map_err(internal)?;
+    let same = st.same_stream.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let by_uuid: HashMap<&str, (Option<usize>, &str)> = list.iter().map(|(r, c)| (c.uuid.as_str(), (*r, c.name.as_str()))).collect();
     let out: Vec<Value> = list
         .iter()
         .map(|(rank, c)| {
             let row = rows.get(&c.uuid).cloned().unwrap_or_default();
+            let same_as = same.get(&c.uuid).map(|k| {
+                let (r, n) = by_uuid.get(k.as_str()).copied().unwrap_or((None, ""));
+                json!({ "uuid": k, "name": n, "rank": r })
+            });
             json!({
-                "uuid": c.uuid, "name": c.name, "rank": rank,
+                "uuid": c.uuid, "name": c.name, "rank": rank, "same_as": same_as,
                 "mode": if pinned.contains_key(&c.uuid) { Some("pin") } else if excluded.contains(&c.uuid) { Some("exclude") } else { None },
                 "watched": watched.get(&c.uuid),
                 "row": row,
@@ -272,6 +278,17 @@ async fn station(State(st): State<Arc<AppState>>, Path(uuid): Path<String>) -> A
                 "album": n.album, "art_url": n.art_url, "now_rules": n.raw.as_deref().map(explain) })
     });
     let events: Vec<Value> = st.ops.events.newest(50, |e| e.uuid == uuid).into_iter().map(|(_, e)| json!(e)).collect();
+    // Duplicates (dupes.rs): which candidate is checked for this stream, or which are answered from this one.
+    let (same_as, duplicates) = {
+        let same = st.same_stream.read().unwrap_or_else(|e| e.into_inner());
+        (same.get(&uuid).cloned(), same.iter().filter(|(_, k)| **k == uuid).map(|(u, _)| u.clone()).collect::<Vec<_>>())
+    };
+    let mut linked = duplicates.clone();
+    linked.extend(same_as.clone());
+    let names: HashMap<String, Option<String>> = st.db.now_many(linked).await.map_err(internal)?.into_iter().map(|(u, n, _)| (u, n)).collect();
+    let named = |u: &String| json!({ "uuid": u, "name": names.get(u).cloned().flatten() });
+    let same_as = same_as.as_ref().map(named);
+    let duplicates: Vec<Value> = duplicates.iter().map(named).collect();
     if s.is_none() && w.is_none() && now.is_none() {
         return Err(err(StatusCode::NOT_FOUND, "nothing known about this station yet; probe it or pin it", None));
     }
@@ -281,6 +298,8 @@ async fn station(State(st): State<Arc<AppState>>, Path(uuid): Path<String>) -> A
         "station": s,
         "platform": s.as_ref().map(|s| crate::platforms::detect(&s.url).name()),
         "mode": mode_of(&st, &uuid),
+        "same_as": same_as,
+        "duplicates": duplicates,
         "watched": w,
         "now": now_json,
         "stream": info,

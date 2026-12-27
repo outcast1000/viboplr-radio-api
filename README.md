@@ -27,6 +27,11 @@ Live at **https://radio.viboplr.com**. A single Rust binary (~9 MB, ~20 MB RAM) 
   `title_source` in `/json/stations/{uuid}` is `icy`, `zeno` or `triton`. Triton also sends the
   album and cover art: `album` and `art_url` in `now` and history objects (`null` when unknown;
   any station playing the same song gets them).
+- **The same stream listed more than once** (another name, `http` vs `https`, a tracking
+  parameter, Shoutcast's `/` vs `/;`) is checked once: the entry that sends titles, else the best
+  ranked, with the rank of the best listed entry. The other entries answer with its now playing,
+  history and status, monitored like it; `same_stream_as` in `/json/stations/{uuid}` gives the
+  uuid whose checks answer (`null` otherwise). Search and `/json/onair` list the stream once.
 - **Listener counts** come hourly from the status pages of Icecast and Shoutcast v2 servers that
   publish one (`listeners` in `/json/stations/{uuid}`, `null` otherwise).
 - **Any other station** is checked when someone asks for it. The answer is cached for **180 s**.
