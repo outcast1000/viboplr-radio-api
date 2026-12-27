@@ -45,6 +45,18 @@ impl Meter {
         let m = self.minutes.lock().unwrap_or_else(|e| e.into_inner());
         m.iter().filter(|(at, _)| *at > minute - 60 && *at <= minute).map(|(_, b)| b).sum()
     }
+
+    /// The last 60 minutes, oldest first; the current minute is the last.
+    pub fn per_minute(&self, now: i64) -> Vec<u64> {
+        let minute = now.div_euclid(60);
+        let m = self.minutes.lock().unwrap_or_else(|e| e.into_inner());
+        (minute - 59..=minute)
+            .map(|at| {
+                let slot = m[at.rem_euclid(60) as usize];
+                if slot.0 == at { slot.1 } else { 0 }
+            })
+            .collect()
+    }
 }
 
 /// Clock ticks per second for `/proc/self/stat`. `sysconf(_SC_CLK_TCK)` is 100
@@ -221,6 +233,9 @@ mod tests {
         assert_eq!(m.last_hour(t0 + 60 * 60), 17);
         assert_eq!(m.last_hour(t0 + 3 * 3600), 0);
         assert_eq!(m.total(), 167);
+        let series = m.per_minute(t0 + 60 * 60);
+        assert_eq!(series.len(), 60);
+        assert_eq!((series[0], series[58], series[59]), (0, 10, 7));
     }
 
     #[test]

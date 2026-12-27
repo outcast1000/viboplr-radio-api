@@ -50,6 +50,29 @@ impl Probe {
 /// `icy-metaint` of audio, so callers ask for it only for stations that send
 /// titles.
 pub async fn probe(client: &StreamClient, url: &str, timeout: Duration, max_read: usize, allow_private: bool, second_block: bool) -> Probe {
+    probe_with(client, url, timeout, max_read, allow_private, second_block, &mut None).await
+}
+
+/// What a probe saw, for the admin's "probe now".
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Trace {
+    /// The URL that answered, after `hops`.
+    pub url: String,
+    /// Redirects followed: (URL, status).
+    pub hops: Vec<(String, u16)>,
+    pub headers: Vec<(String, String)>,
+    /// Each ICY metadata block read, decoded (an empty one is "").
+    pub meta_blocks: Vec<String>,
+}
+
+/// `probe`, also returning what it saw.
+pub async fn probe_traced(client: &StreamClient, url: &str, timeout: Duration, max_read: usize, allow_private: bool, second_block: bool) -> (Probe, Trace) {
+    let mut trace = Some(Trace::default());
+    let p = probe_with(client, url, timeout, max_read, allow_private, second_block, &mut trace).await;
+    (p, trace.unwrap_or_default())
+}
+
+async fn probe_with(client: &StreamClient, url: &str, timeout: Duration, max_read: usize, allow_private: bool, second_block: bool, trace: &mut Option<Trace>) -> Probe {
     let parsed = match Url::parse(url) {
         Ok(u) if url_allowed(&u, allow_private) => u,
         Ok(_) => return Probe::fail("address not allowed", None, None),
@@ -59,7 +82,7 @@ pub async fn probe(client: &StreamClient, url: &str, timeout: Duration, max_read
     // A second metadata block is only worth waiting for until just before the
     // timeout: the first one is a valid (empty) result.
     let second_by = tokio::time::Instant::now() + timeout.saturating_sub(Duration::from_millis(250));
-    let mut p = match tokio::time::timeout(timeout, probe_inner(client, parsed, max_read, second_block.then_some(second_by), &received)).await {
+    let mut p = match tokio::time::timeout(timeout, probe_inner(client, parsed, max_read, second_block.then_some(second_by), &received, trace)).await {
         Ok(p) => p,
         Err(_) => Probe::fail("timeout", None, None),
     };
@@ -67,7 +90,7 @@ pub async fn probe(client: &StreamClient, url: &str, timeout: Duration, max_read
     p
 }
 
-async fn probe_inner(client: &StreamClient, url: Url, max_read: usize, second_by: Option<tokio::time::Instant>, received: &AtomicU64) -> Probe {
+async fn probe_inner(client: &StreamClient, url: Url, max_read: usize, second_by: Option<tokio::time::Instant>, received: &AtomicU64, trace: &mut Option<Trace>) -> Probe {
     let is_hls = url.path().to_ascii_lowercase().ends_with(".m3u8");
     let start = Instant::now();
     let mut resp = match client.get(url, received).await {
@@ -76,6 +99,11 @@ async fn probe_inner(client: &StreamClient, url: Url, max_read: usize, second_by
     };
     let ttfb = Some(start.elapsed().as_millis().min(u32::MAX as u128) as u32);
     let status = resp.status;
+    if let Some(t) = trace.as_mut() {
+        t.url.clone_from(&resp.url);
+        t.hops.clone_from(&resp.hops);
+        t.headers = resp.headers.iter().map(|(k, v)| (k.to_string(), decode(v.as_bytes()))).collect();
+    }
     if !(200..300).contains(&status) {
         return Probe::fail(format!("http {status}"), Some(status), ttfb);
     }
@@ -107,6 +135,9 @@ async fn probe_inner(client: &StreamClient, url: Url, max_read: usize, second_by
         if buf.len() > at {
             let len = buf[at] as usize * 16;
             if buf.len() >= at + 1 + len {
+                if let Some(t) = trace.as_mut() {
+                    t.meta_blocks.push(decode(&buf[at + 1..at + 1 + len]));
+                }
                 if len == 0 && !second && second_by.is_some() && at + 1 + metaint < max_read {
                     second = true;
                     at += 1 + metaint;
@@ -185,7 +216,7 @@ pub struct Cleaned {
     pub is_song: bool,
 }
 
-const NOT_SONGS: &[&str] = &["unknown", "advert", "advertisement", "commercial", "jingle", "station id", "news", "werbung", "publicité", "publicidad"];
+pub const NOT_SONGS: &[&str] = &["unknown", "advert", "advertisement", "commercial", "jingle", "station id", "news", "werbung", "publicité", "publicidad"];
 
 /// Top-level domains that mark a word as a web address (`walmradio.com`).
 /// A short list on purpose: a dot between letters also occurs in song titles
@@ -363,13 +394,22 @@ fn without_label<'a>(s: &'a str, names: &[&str]) -> &'a str {
 
 /// Splits `Artist - Title` and decides whether this is a song or something else
 /// (the station's name, an ad, an id, a URL...). `names` are the station's
-/// name and its `icy-name`.
+/// name and its `icy-name`. (The service uses `classify`.)
+#[cfg(test)]
 pub fn clean(raw: &str, names: &[&str]) -> Cleaned {
+    classify(raw, names, &[]).0
+}
+
+/// Splits `Artist - Title` and decides whether this is a song, saying why:
+/// "song", or why it is not one. `names` are the station's name and its
+/// `icy-name`. `extra`: more phrases that are never songs (lowercase), set
+/// on the admin pages; a title that contains one as whole words is rejected.
+pub fn classify(raw: &str, names: &[&str], extra: &[String]) -> (Cleaned, &'static str) {
     let raw = raw.trim();
-    let not_song = |title: Option<String>| Cleaned { artist: None, title, is_song: false };
+    let not_song = |title: Option<String>, why: &'static str| (Cleaned { artist: None, title, is_song: false }, why);
 
     if raw.is_empty() {
-        return not_song(None);
+        return not_song(None, "empty");
     }
     // Other layouts some stations send, turned into the usual one. `raw` is
     // kept as received.
@@ -391,19 +431,22 @@ pub fn clean(raw: &str, names: &[&str]) -> Cleaned {
                 title_by_artist = true;
                 song = head.to_string();
             }
-            _ => return not_song(Some(raw.to_string())),
+            _ => return not_song(Some(raw.to_string()), "web address"),
         }
     }
     if song.is_empty() || fields.as_ref().is_some_and(|(a, t)| a.is_empty() || t.is_empty() || has_web_address(a) || has_web_address(t)) {
-        return not_song(Some(raw.to_string()));
+        return not_song(Some(raw.to_string()), "empty field");
     }
     let song = without_label(&song, names);
     let lower = song.to_lowercase();
     if song.chars().all(|c| !c.is_alphabetic()) {
-        return not_song(Some(raw.to_string()));
+        return not_song(Some(raw.to_string()), "no letters");
     }
     if NOT_SONGS.iter().any(|w| lower == *w || lower.starts_with(&format!("{w} "))) {
-        return not_song(Some(raw.to_string()));
+        return not_song(Some(raw.to_string()), "blocklist");
+    }
+    if extra.iter().any(|p| contains_words(&lower, p)) {
+        return not_song(Some(raw.to_string()), "custom blocklist");
     }
     for n in names {
         let n = n.trim().to_lowercase();
@@ -416,7 +459,7 @@ pub fn clean(raw: &str, names: &[&str]) -> Cleaned {
         // starts with it, or is a plain message that mentions it.
         let multi_word = n.split_whitespace().count() >= 2;
         if lower == n || lower.starts_with(&format!("{n} -")) || multi_word && contains_words(&lower, &n) || contains_words(&lower, &n) && !lower.contains(" - ") {
-            return not_song(Some(raw.to_string()));
+            return not_song(Some(raw.to_string()), "station name");
         }
     }
     let split = match &fields {
@@ -425,22 +468,41 @@ pub fn clean(raw: &str, names: &[&str]) -> Cleaned {
         None => SEPARATORS[..4].iter().find_map(|sep| song.split_once(sep)),
     };
     let Some((a, t)) = split else {
-        return not_song(Some(raw.to_string()));
+        return not_song(Some(raw.to_string()), "no artist - title");
     };
     let (mut a, t) = (a.trim(), t.trim());
     if decoded.is_some() {
         a = undoubled(a);
     }
     if a.is_empty() || t.is_empty() || a.eq_ignore_ascii_case(t) || a.chars().all(|c| !c.is_alphabetic()) && t.chars().all(|c| !c.is_alphabetic()) {
-        return not_song(Some(raw.to_string()));
+        return not_song(Some(raw.to_string()), "bad artist or title");
     }
     for n in names {
         let n = n.trim().to_lowercase();
         if n.chars().count() >= 4 && a.to_lowercase() == n {
-            return not_song(Some(raw.to_string()));
+            return not_song(Some(raw.to_string()), "artist is the station");
         }
     }
-    Cleaned { artist: Some(a.to_string()), title: Some(t.to_string()), is_song: true }
+    (Cleaned { artist: Some(a.to_string()), title: Some(t.to_string()), is_song: true }, "song")
+}
+
+/// Why an accepted song may not be one, for the admin's title review.
+pub fn doubt(c: &Cleaned) -> Option<&'static str> {
+    let (Some(a), Some(t)) = (&c.artist, &c.title) else { return None };
+    let (la, lt) = (a.to_lowercase(), t.to_lowercase());
+    if a.chars().count() > 60 || t.chars().count() > 100 {
+        Some("very long")
+    } else if SEPARATORS[..4].iter().any(|s| t.contains(s)) {
+        Some("title has another separator")
+    } else if ["radio", "fm", "on air", "live"].iter().any(|w| contains_words(&la, w)) {
+        Some("artist sounds like a station")
+    } else if a.starts_with('@') || a.contains('#') || t.contains('#') {
+        Some("social handle or hashtag")
+    } else if la.chars().filter(|c| c.is_ascii_digit()).count() * 2 > la.chars().count() || lt.chars().filter(|c| c.is_ascii_digit()).count() * 2 > lt.chars().count() {
+        Some("mostly digits")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -453,6 +515,32 @@ mod tests {
         assert_eq!(parse_stream_title("StreamTitle='Guns N' Roses - Don't Cry';").as_deref(), Some("Guns N' Roses - Don't Cry"));
         assert_eq!(parse_stream_title("StreamTitle='';"), None);
         assert_eq!(parse_stream_title("nothing"), None);
+    }
+
+    #[test]
+    fn classify_says_why() {
+        let why = |raw: &str| classify(raw, &["Radio Armisa"], &[]).1;
+        assert_eq!(why("Daft Punk - One More Time"), "song");
+        assert_eq!(why(""), "empty");
+        assert_eq!(why("Listen on www.example.com"), "web address");
+        assert_eq!(why("12345"), "no letters");
+        assert_eq!(why("Advertisement"), "blocklist");
+        assert_eq!(why("Radio Armisa live"), "station name");
+        assert_eq!(why("Just a sentence"), "no artist - title");
+        // The admin's phrases, as whole words.
+        let extra = vec!["promo break".to_string()];
+        assert_eq!(classify("Promo Break - Summer", &[], &extra).1, "custom blocklist");
+        assert_eq!(classify("Promo Breaker - Summer", &[], &extra).1, "song");
+    }
+
+    #[test]
+    fn doubts_odd_songs() {
+        let d = |raw: &str| doubt(&clean(raw, &[]));
+        assert_eq!(d("Daft Punk - One More Time"), None);
+        assert_eq!(d("Radio Hits FM - Morning Show"), Some("artist sounds like a station"));
+        assert_eq!(d("Artist - Title - Remix"), Some("title has another separator"));
+        assert_eq!(d("@djsomeone - New Track"), Some("social handle or hashtag"));
+        assert_eq!(d("Not a song"), None, "only songs are doubted");
     }
 
     #[test]

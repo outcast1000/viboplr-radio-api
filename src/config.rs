@@ -68,6 +68,98 @@ pub struct Config {
     pub batch_max: usize,
     pub history_days: u32,
     pub checks_days: u32,
+
+    /// GitHub login for the admin pages (`/admin`), from the `AUTH_*`
+    /// settings the github-login skill writes. `None` when none is set: the
+    /// admin pages don't exist then.
+    pub admin: Option<AdminAuth>,
+    pub admin_session: Duration,
+}
+
+/// `AUTH_URL`, `AUTH_GITHUB_ID`, `AUTH_GITHUB_SECRET`, `AUTH_SECRET` and
+/// `AUTH_ALLOWED_EMAILS`. Not `RADIO_` settings: the github-login skill
+/// writes and checks them under these names.
+#[derive(Clone)]
+pub struct AdminAuth {
+    /// The service's address, without a path or trailing slash.
+    pub url: String,
+    pub client_id: String,
+    pub client_secret: Secret,
+    /// Signs the cookies.
+    pub secret: Secret,
+    /// Lowercase; only verified GitHub emails on this list get in.
+    pub allowed: Vec<String>,
+}
+
+// The emails stay out of the startup log too.
+impl std::fmt::Debug for AdminAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminAuth").field("url", &self.url).field("client_id", &self.client_id).field("allowed", &self.allowed.len()).finish_non_exhaustive()
+    }
+}
+
+impl AdminAuth {
+    /// From the environment. None set: `Ok(None)`. Some set, or invalid: an
+    /// error, so the service doesn't start with a half-configured login.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let get = |n: &str| env::var(n).unwrap_or_default().trim().to_string();
+        let (url, id, secret, key, allowed) = (get("AUTH_URL"), get("AUTH_GITHUB_ID"), get("AUTH_GITHUB_SECRET"), get("AUTH_SECRET"), get("AUTH_ALLOWED_EMAILS"));
+        if [&url, &id, &secret, &key, &allowed].iter().all(|v| v.is_empty()) {
+            return Ok(None);
+        }
+        Self::new(&url, &id, &secret, &key, &allowed).map(Some)
+    }
+
+    pub fn new(url: &str, client_id: &str, client_secret: &str, secret: &str, allowed: &str) -> Result<Self, String> {
+        let u = url::Url::parse(url).map_err(|_| "AUTH_URL is not a URL".to_string())?;
+        let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if !(u.scheme() == "https" || u.scheme() == "http" && local) {
+            return Err("AUTH_URL must be https, except on localhost".into());
+        }
+        if client_id.is_empty() || client_secret.is_empty() {
+            return Err("set AUTH_GITHUB_ID and AUTH_GITHUB_SECRET".into());
+        }
+        if secret.len() < 32 {
+            return Err("set AUTH_SECRET to at least 32 random characters".into());
+        }
+        let allowed: Vec<String> = allowed.split(',').map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()).collect();
+        // An empty list is a mistake, not "everyone"; and "*" makes no sense for admin pages.
+        if allowed.is_empty() || allowed.iter().any(|e| !e.contains('@') || e.contains('*')) {
+            return Err("set AUTH_ALLOWED_EMAILS to comma-separated email addresses (not *)".into());
+        }
+        Ok(AdminAuth {
+            url: url.trim_end_matches('/').to_string(),
+            client_id: client_id.to_string(),
+            client_secret: Secret(client_secret.to_string()),
+            secret: Secret(secret.to_string()),
+            allowed,
+        })
+    }
+
+    pub fn https(&self) -> bool {
+        self.url.starts_with("https://")
+    }
+
+    pub fn is_allowed(&self, email: &str) -> bool {
+        self.allowed.iter().any(|a| a.eq_ignore_ascii_case(email))
+    }
+}
+
+/// A value kept out of logs: `Config` is logged at startup.
+#[derive(Clone, Default)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_empty() { "\"\"" } else { "\"<redacted>\"" })
+    }
+}
+
+impl FromStr for Secret {
+    type Err = std::convert::Infallible;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Secret(s.to_string()))
+    }
 }
 
 /// https://www.cloudflare.com/ips/ (checked 2026-12-24).
@@ -151,7 +243,13 @@ impl Config {
             batch_max: var("BATCH_MAX", 100),
             history_days: var("HISTORY_DAYS", 7),
             checks_days: var("CHECKS_DAYS", 7),
+            admin: AdminAuth::from_env().unwrap_or_else(|e| panic!("admin login settings: {e}")),
+            admin_session: Duration::from_secs(var("ADMIN_SESSION_HOURS", 168u64) * 3600),
         }
+    }
+
+    pub fn admin_enabled(&self) -> bool {
+        self.admin.is_some()
     }
 }
 
@@ -165,5 +263,27 @@ mod tests {
         assert_eq!(header_setting(Some("".into()), "x-real-ip"), "");
         assert_eq!(header_setting(Some("  ".into()), "x-real-ip"), "");
         assert_eq!(header_setting(Some(" X-Forwarded-For ".into()), "x-real-ip"), "x-forwarded-for");
+    }
+
+    #[test]
+    fn secrets_stay_out_of_debug_output() {
+        let s = format!("{:?}", Secret("hunter2".into()));
+        assert!(!s.contains("hunter2"));
+        let a = AdminAuth::new("https://x.example", "id", "hunter2", &"k".repeat(32), "me@example.com").unwrap();
+        let s = format!("{a:?}");
+        assert!(!s.contains("hunter2") && !s.contains("me@example.com"), "{s}");
+    }
+
+    #[test]
+    fn admin_login_settings_are_checked() {
+        let key = "k".repeat(32);
+        let ok = |url: &str, allowed: &str| AdminAuth::new(url, "id", "secret", &key, allowed);
+        assert!(ok("https://radio.example", "Me@Example.com").unwrap().is_allowed("me@example.com"));
+        assert!(ok("http://localhost:8080", "me@example.com").is_ok());
+        assert!(ok("http://radio.example", "me@example.com").is_err(), "http only on localhost");
+        assert!(ok("https://radio.example", "").is_err(), "empty list");
+        assert!(ok("https://radio.example", "*").is_err(), "everyone");
+        assert!(AdminAuth::new("https://radio.example", "id", "secret", "short", "me@example.com").is_err());
+        assert!(AdminAuth::new("https://radio.example", "", "secret", &key, "me@example.com").is_err());
     }
 }

@@ -114,7 +114,27 @@ END;
 CREATE TRIGGER IF NOT EXISTS now_fts_delete AFTER DELETE ON now BEGIN
     DELETE FROM now_fts WHERE uuid = old.uuid;
 END;
+
+-- Set on the admin pages (overrides.rs). mode: pin (always monitored) or
+-- exclude (never monitored).
+CREATE TABLE IF NOT EXISTS admin_stations (
+    uuid TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+-- Extra phrases that are never songs, on top of icy.rs's built-in list.
+CREATE TABLE IF NOT EXISTS admin_blocklist (
+    phrase TEXT PRIMARY KEY,
+    at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS admin_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 "#;
+
+/// Pinned stations are kept like top list ones: `prune` must not delete them.
+const NOT_PINNED: &str = "uuid NOT IN (SELECT uuid FROM admin_stations WHERE mode = 'pin')";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Station {
@@ -740,9 +760,9 @@ impl Db {
             let k = c.execute("DELETE FROM checks WHERE at < ?1", [now - checks_days as i64 * 86_400])?;
             // Unmonitored stations nobody asked about for a while.
             let old = now - checks_days as i64 * 86_400;
-            c.execute("DELETE FROM now WHERE checked_at < ?1 AND uuid NOT IN (SELECT uuid FROM stations WHERE top_rank IS NOT NULL)", [old])?;
-            c.execute("DELETE FROM stream_info WHERE updated_at < ?1 AND uuid NOT IN (SELECT uuid FROM stations WHERE top_rank IS NOT NULL)", [old])?;
-            c.execute("DELETE FROM stations WHERE fetched_at < ?1 AND top_rank IS NULL", [old])?;
+            c.execute(&format!("DELETE FROM now WHERE checked_at < ?1 AND uuid NOT IN (SELECT uuid FROM stations WHERE top_rank IS NOT NULL) AND {NOT_PINNED}"), [old])?;
+            c.execute(&format!("DELETE FROM stream_info WHERE updated_at < ?1 AND uuid NOT IN (SELECT uuid FROM stations WHERE top_rank IS NOT NULL) AND {NOT_PINNED}"), [old])?;
+            c.execute(&format!("DELETE FROM stations WHERE fetched_at < ?1 AND top_rank IS NULL AND {NOT_PINNED}"), [old])?;
             // Art for songs no play in history refers to any more.
             c.execute("DELETE FROM track_art WHERE seen_at < ?1", [now - history_days as i64 * 86_400])?;
             // Counts older than a day aren't "now" any more.
@@ -752,6 +772,130 @@ impl Db {
         })
         .await
     }
+
+    // ---------- admin pages ----------
+
+    /// Everything `overrides.rs` keeps. A pinned station whose details are
+    /// gone from `stations` is left out (and logged).
+    pub async fn load_overrides(&self) -> rusqlite::Result<crate::overrides::Overrides> {
+        self.call(|c| {
+            let mut o = crate::overrides::Overrides::default();
+            let mut st = c.prepare("SELECT a.uuid, a.mode, s.name, s.url FROM admin_stations a LEFT JOIN stations s USING (uuid)")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?)))?;
+            for row in rows {
+                match row? {
+                    (uuid, m, _, _) if m == "exclude" => {
+                        o.excluded.insert(uuid);
+                    }
+                    (uuid, _, Some(name), Some(url)) => {
+                        o.pinned.insert(uuid.clone(), crate::scheduler::Candidate { uuid, name, url });
+                    }
+                    (uuid, _, _, _) => tracing::warn!("pinned station {uuid} has no details stored; pin it again"),
+                }
+            }
+            let mut st = c.prepare("SELECT phrase FROM admin_blocklist ORDER BY phrase")?;
+            o.blocklist = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let budget: Option<String> = c
+                .query_row("SELECT value FROM admin_settings WHERE key = ?1", [crate::overrides::BUDGET_KEY], |r| r.get(0))
+                .optional()?;
+            o.budget = budget.and_then(|v| v.parse().ok());
+            Ok(o)
+        })
+        .await
+    }
+
+    /// `mode`: pin, exclude, or `None` to clear.
+    pub async fn set_station_mode(&self, uuid: String, mode: Option<&'static str>, now: i64) -> rusqlite::Result<()> {
+        self.call(move |c| {
+            match mode {
+                Some(m) => c.execute(
+                    "INSERT INTO admin_stations (uuid, mode, at) VALUES (?1, ?2, ?3) ON CONFLICT(uuid) DO UPDATE SET mode = excluded.mode, at = excluded.at",
+                    params![uuid, m, now],
+                )?,
+                None => c.execute("DELETE FROM admin_stations WHERE uuid = ?1", [uuid])?,
+            };
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_blocklist(&self, phrase: String, add: bool, now: i64) -> rusqlite::Result<()> {
+        self.call(move |c| {
+            if add {
+                c.execute("INSERT OR IGNORE INTO admin_blocklist (phrase, at) VALUES (?1, ?2)", params![phrase, now])?;
+            } else {
+                c.execute("DELETE FROM admin_blocklist WHERE phrase = ?1", [phrase])?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_setting(&self, key: &'static str, value: Option<String>) -> rusqlite::Result<()> {
+        self.call(move |c| {
+            match value {
+                Some(v) => c.execute(
+                    "INSERT INTO admin_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, v],
+                )?,
+                None => c.execute("DELETE FROM admin_settings WHERE key = ?1", [key])?,
+            };
+            Ok(())
+        })
+        .await
+    }
+
+    /// One row per station for the admin stations table: the latest check,
+    /// 24 h uptime, what it plays, its stream kind and listeners.
+    pub async fn admin_rows(&self, uuids: Vec<String>, now: i64) -> rusqlite::Result<HashMap<String, AdminRow>> {
+        self.call(move |c| {
+            let mut last = c.prepare("SELECT at, ok, error FROM checks WHERE uuid = ?1 ORDER BY at DESC LIMIT 1")?;
+            let mut day = c.prepare("SELECT AVG(ok), COUNT(*) FROM checks WHERE uuid = ?1 AND at >= ?2")?;
+            let mut now_q = c.prepare("SELECT raw, is_song, since FROM now WHERE uuid = ?1")?;
+            let mut info = c.prepare("SELECT json FROM stream_info WHERE uuid = ?1")?;
+            let mut lis = c.prepare("SELECT current FROM listeners WHERE uuid = ?1")?;
+            let mut out = HashMap::with_capacity(uuids.len());
+            for u in uuids {
+                let mut row = AdminRow::default();
+                if let Some((at, ok, error)) = last.query_row([&u], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()? {
+                    row.last_check_at = Some(at);
+                    row.last_ok = Some(ok);
+                    row.last_error = error;
+                }
+                let (up, n): (Option<f64>, i64) = day.query_row(params![u, now - 86_400], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                row.uptime_24h = up.map(|v| (v * 1000.0).round() / 1000.0);
+                row.checks_24h = n;
+                if let Some((raw, is_song, since)) = now_q.query_row([&u], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()? {
+                    row.now_raw = raw;
+                    row.now_is_song = is_song;
+                    row.now_since = Some(since);
+                }
+                let json: Option<String> = info.query_row([&u], |r| r.get(0)).optional()?;
+                row.kind = json
+                    .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
+                    .and_then(|v| v["kind"].as_str().map(str::to_string));
+                row.listeners = lis.query_row([&u], |r| r.get(0)).optional()?.flatten();
+                out.insert(u, row);
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AdminRow {
+    pub last_check_at: Option<i64>,
+    pub last_ok: Option<bool>,
+    pub last_error: Option<String>,
+    pub uptime_24h: Option<f64>,
+    pub checks_24h: i64,
+    pub now_raw: Option<String>,
+    pub now_is_song: bool,
+    pub now_since: Option<i64>,
+    /// icy | no-icy | hls, from the last stream check that answered.
+    pub kind: Option<String>,
+    pub listeners: Option<i64>,
 }
 
 fn now_row(c: &Connection, uuid: &str) -> rusqlite::Result<Option<Now>> {
