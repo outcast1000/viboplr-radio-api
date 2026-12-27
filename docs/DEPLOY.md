@@ -86,6 +86,41 @@ curl -s https://radio.viboplr.com/json/stats | jq '{bandwidth, process}'
 - `process`: CPU seconds and % of one CPU (last minute and average), resident memory, the
   container's CPU and memory limits, and the database size. Linux only; `null` elsewhere.
 
+## 6. Admin pages (optional)
+`/admin` shows the monitoring state, lets you probe and pin stations, tune the blocklist and the
+check budget, and read recent logs. It exists only when the five `AUTH_*` settings are set;
+otherwise `/admin` is a 404. With some but not all of them, or an invalid one, the service refuses
+to start.
+
+Login is "Log in with GitHub" through a private GitHub App (Viboplr Radio Admin, owned by
+outcast1000) whose only permission is reading email addresses. Only verified emails listed in
+`AUTH_ALLOWED_EMAILS` get in; the list is checked on every request. The app and the settings were
+made with the [github-login skill](https://github.com/outcast1000/agent-skill-github-login)
+(`~/.claude/skills/github-login`); `G` below is `python3 ~/.claude/skills/github-login/scripts/github_app.py`.
+
+| Setting | |
+|---|---|
+| `AUTH_URL` | `https://radio.viboplr.com` (callback: `/admin/callback`) |
+| `AUTH_ALLOWED_EMAILS` | comma-separated emails; `*` is refused |
+| `AUTH_GITHUB_ID`, `AUTH_GITHUB_SECRET` | the GitHub App's credentials |
+| `AUTH_SECRET` | signs the cookies; a new one signs everyone out |
+| `RADIO_ADMIN_SESSION_HOURS` | session length, default 168 |
+
+The production values are in `deploy/.env` (gitignored), local ones (`http://localhost:8080`) in
+`.env`. To go live, append the five `AUTH_*` lines of `deploy/.env` to `~/viboplr-radio-api-deploy/.env`
+on the server, then deploy as usual. Run locally with `set -a; . ./.env; set +a; cargo run --release`.
+
+- Check the credentials: `G check deploy/.env .env` (prints no secret).
+- Who may log in: edit `AUTH_ALLOWED_EMAILS` on the server and restart. Anyone but the app's owner
+  also needs the GitHub App made public (its settings, Advanced).
+- Another address: `G add-target --from deploy/.env --target <url> <env file> --callback-path /admin/callback`,
+  then add the printed callback URL in the GitHub App's settings.
+- New client secret: generate it in the GitHub App's settings, put it in both env files.
+
+Admin responses are `Cache-Control: private, no-store`, so Cloudflare never caches them. Pins,
+exclusions, the blocklist and the budget override are stored in the database (`admin_*` tables)
+and survive restarts and updates.
+
 ## Resources
 ~20 MB RAM (limit 128 MB), negligible CPU, ~100 GB/month of traffic, a few hundred MB of disk.
 

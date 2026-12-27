@@ -1,3 +1,4 @@
+mod admin;
 mod api;
 mod config;
 mod db;
@@ -5,6 +6,8 @@ mod icy;
 mod listeners;
 mod metrics;
 mod net;
+mod ops;
+mod overrides;
 mod platforms;
 mod ratelimit;
 mod rb;
@@ -19,7 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::RwLock;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
 
 use config::Config;
 use db::Db;
@@ -62,11 +67,48 @@ pub struct AppState {
     pub started: Instant,
     /// Stream servers by origin: which status page they have.
     pub servers: Mutex<HashMap<String, listeners::Server>>,
+    /// Logs, events and counters for the admin pages.
+    pub ops: ops::Ops,
+    /// Set on the admin pages; see `overrides.rs`.
+    pub overrides: std::sync::RwLock<overrides::Overrides>,
+    /// Signs admin session cookies.
+    pub admin_keys: admin::auth::Keys,
     inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     unknown: Mutex<HashMap<String, Instant>>,
 }
 
 impl AppState {
+    pub fn overrides(&self) -> std::sync::RwLockReadGuard<'_, overrides::Overrides> {
+        self.overrides.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Expected scheduled checks per hour monitoring may use: the admin's
+    /// setting, or `RADIO_CHECK_BUDGET_PER_H`.
+    pub fn check_budget(&self) -> u32 {
+        self.overrides().budget.unwrap_or(self.cfg.check_budget_per_h)
+    }
+
+    /// Cleans a title, with the admin's blocklist.
+    pub fn classify(&self, raw: &str, names: &[&str]) -> (icy::Cleaned, &'static str) {
+        icy::classify(raw, names, &self.overrides().blocklist)
+    }
+
+    /// Keeps a new title for the admin's review when it was rejected or is doubtful.
+    fn sample_title(&self, uuid: &str, name: &str, raw: &str, cl: &icy::Cleaned, why: &'static str) {
+        let reason = if cl.is_song { icy::doubt(cl) } else { Some(why) };
+        let Some(reason) = reason else { return };
+        let sample = ops::TitleSample {
+            at: now_ts(),
+            uuid: uuid.to_string(),
+            name: name.to_string(),
+            raw: raw.to_string(),
+            artist: cl.artist.clone(),
+            title: cl.title.clone(),
+            reason,
+        };
+        if cl.is_song { self.ops.doubtful.push(sample) } else { self.ops.rejected.push(sample) }
+    }
+
     pub fn inflight_lock(&self, uuid: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut m = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
         m.retain(|_, l| Arc::strong_count(l) > 1);
@@ -119,13 +161,19 @@ pub struct Outcome {
 pub async fn check_station(st: &AppState, uuid: &str, name: &str, url: &str, record_play: bool, with_title: bool, second_block: bool) -> Outcome {
     let cfg = &st.cfg;
     let probe = icy::probe(&st.streams, url, cfg.check_timeout, cfg.max_read_bytes, cfg.allow_private_networks, second_block).await;
-    let cleaned = probe.title.as_deref().map(|raw| {
+    let classified = probe.title.as_deref().map(|raw| {
         let icy_name = probe.info.as_ref().and_then(|i| i.icy_name.clone()).unwrap_or_default();
-        icy::clean(raw, &[name, &icy_name])
+        st.classify(raw, &[name, &icy_name])
     });
     tracing::debug!(uuid, ok = probe.ok, title = ?probe.title, err = ?probe.error, bytes = probe.bytes, "checked");
-    st.stats.stream_bytes.add(probe.bytes, now_ts());
-    let (ok, title) = (probe.ok, probe.title.is_some());
+    let t = now_ts();
+    st.stats.stream_bytes.add(probe.bytes, t);
+    st.ops.checks.add(1, t);
+    if !probe.ok {
+        st.ops.check_failures.add(1, t);
+    }
+    let (ok, title) = (probe.ok, probe.title.clone());
+    let cleaned = classified.as_ref().map(|c| c.0.clone());
     let changed = match st.db.save_check(uuid.to_string(), probe, cleaned, record_play, with_title, now_ts()).await {
         Ok(changed) => changed,
         Err(e) => {
@@ -133,7 +181,12 @@ pub async fn check_station(st: &AppState, uuid: &str, name: &str, url: &str, rec
             false
         }
     };
-    Outcome { ok, title: title && with_title, changed }
+    if changed && with_title
+        && let (Some(raw), Some((cl, why))) = (&title, &classified)
+    {
+        st.sample_title(uuid, name, raw, cl, why);
+    }
+    Outcome { ok, title: title.is_some() && with_title, changed }
 }
 
 /// Reads what a station plays from its platform and stores the title. Says
@@ -145,7 +198,8 @@ pub async fn check_platform(st: &AppState, uuid: &str, name: &str, src: &platfor
     st.stats.platform_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     tracing::debug!(uuid, source = src.name(), ?res, bytes, "platform checked");
     let meta = res?;
-    let cleaned = meta.raw.as_deref().map(|raw| icy::clean(raw, &[name]));
+    let classified = meta.raw.as_deref().map(|raw| st.classify(raw, &[name]));
+    let cleaned = classified.as_ref().map(|c| c.0.clone());
     if let Some(cl) = cleaned.as_ref().filter(|c| c.is_song)
         && let (Some(artist), Some(title)) = (&cl.artist, &cl.title)
         && (meta.album.is_some() || meta.art_url.is_some())
@@ -157,6 +211,11 @@ pub async fn check_platform(st: &AppState, uuid: &str, name: &str, src: &platfor
         tracing::error!("saving title for {uuid}: {e}");
         "database error".to_string()
     })?;
+    if changed
+        && let (Some(raw), Some((cl, why))) = (&meta.raw, &classified)
+    {
+        st.sample_title(uuid, name, raw, cl, why);
+    }
     Ok((Outcome { ok: true, title: meta.raw.is_some(), changed }, meta))
 }
 
@@ -176,8 +235,11 @@ async fn shutdown() {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+    // Logs go to stdout as before (RUST_LOG), and from info up to the admin pages.
+    let log_ring = Arc::new(ops::Ring::new(ops::LOG_LINES));
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))))
+        .with(ops::LogLayer(log_ring.clone()).with_filter(tracing_subscriber::filter::LevelFilter::INFO))
         .init();
     #[allow(deprecated)] // ring: fine for our use, avoids aws-lc build deps
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -185,6 +247,10 @@ async fn main() {
     let cfg = Config::from_env();
     tracing::info!(?cfg, "starting viboplr-radio-api {}", env!("CARGO_PKG_VERSION"));
     let db = Db::open(&cfg.db_path).expect("opening the database");
+    let overrides = db.load_overrides().await.expect("reading admin settings");
+    if cfg.admin_enabled() {
+        tracing::info!("admin pages at {}/admin", cfg.admin.as_ref().map_or("", |a| a.url.as_str()));
+    }
 
     let st = Arc::new(AppState {
         rb: Rb::new(net::api_client(&cfg), cfg.rb_servers.clone()),
@@ -196,6 +262,9 @@ async fn main() {
         stats: Stats::default(),
         started: Instant::now(),
         servers: Mutex::new(HashMap::new()),
+        ops: ops::Ops::new(log_ring),
+        overrides: std::sync::RwLock::new(overrides),
+        admin_keys: admin::auth::Keys::new(cfg.admin.as_ref()),
         inflight: Mutex::new(HashMap::new()),
         unknown: Mutex::new(HashMap::new()),
         db,

@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, MatchedPath, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -33,18 +33,21 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/json/search/stations", get(search_stations))
         .route("/json/stats", get(stats))
         .layer(middleware::from_fn_with_state(st.clone(), rate_limit));
-    Router::new()
+    let mut app = Router::new()
         .route("/", get(index))
         .route("/health", get(|| async { "ok" }))
-        .merge(api)
-        .fallback(|| async { err(StatusCode::NOT_FOUND, "not found", None) })
+        .merge(api);
+    if st.cfg.admin_enabled() {
+        app = app.merge(crate::admin::router(st.clone()));
+    }
+    app.fallback(|| async { err(StatusCode::NOT_FOUND, "not found", None) })
         .layer(middleware::from_fn_with_state(st.clone(), common_headers))
         .with_state(st)
 }
 
 // ---------- errors and helpers ----------
 
-fn err(code: StatusCode, msg: &str, retry_after: Option<u64>) -> Response {
+pub(crate) fn err(code: StatusCode, msg: &str, retry_after: Option<u64>) -> Response {
     let mut r = (code, Json(json!({ "error": msg, "retry_after": retry_after }))).into_response();
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Some(s) = retry_after {
@@ -59,12 +62,12 @@ fn ok(v: Value, max_age: u32) -> Response {
     r
 }
 
-fn internal(e: impl std::fmt::Display) -> Response {
+pub(crate) fn internal(e: impl std::fmt::Display) -> Response {
     tracing::error!("{e}");
     err(StatusCode::INTERNAL_SERVER_ERROR, "internal error", None)
 }
 
-fn valid_uuid(s: &str) -> bool {
+pub(crate) fn valid_uuid(s: &str) -> bool {
     s.len() == 36
         && s.chars().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() })
 }
@@ -89,7 +92,12 @@ fn station_json(s: &Station) -> Value {
 }
 
 async fn common_headers(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    // The admin pages set their own headers and are not public traffic.
+    let admin = req.uri().path() == "/admin" || req.uri().path().starts_with("/admin/");
     let mut r = next.run(req).await;
+    if admin {
+        return r;
+    }
     // Our responses are built whole, so their size is known.
     if let Some(n) = axum::body::HttpBody::size_hint(r.body()).exact() {
         st.stats.response_bytes.add(n, now_ts());
@@ -125,6 +133,11 @@ pub fn client_ip(cfg: &crate::config::Config, headers: &HeaderMap, peer: SocketA
 
 async fn rate_limit(State(st): State<Arc<AppState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, mut req: Request, next: Next) -> Response {
     let ip = client_ip(&st.cfg, req.headers(), peer);
+    let t = now_ts();
+    st.ops.requests.add(1, t);
+    if let Some(p) = req.extensions().get::<MatchedPath>() {
+        st.ops.route(p.as_str());
+    }
     match st.limiter.check(ip, Kind::Request) {
         Verdict::Allow => {
             req.extensions_mut().insert(ClientIp(ip));
@@ -132,13 +145,35 @@ async fn rate_limit(State(st): State<Arc<AppState>>, ConnectInfo(peer): ConnectI
         }
         Verdict::Limited(s) => {
             st.stats.rate_limited.fetch_add(1, Ordering::Relaxed);
+            st.ops.limited.add(1, t);
             err(StatusCode::TOO_MANY_REQUESTS, "too many requests", Some(s))
         }
         Verdict::Banned(s) => {
             st.stats.rate_limited.fetch_add(1, Ordering::Relaxed);
+            st.ops.limited.add(1, t);
             err(StatusCode::TOO_MANY_REQUESTS, "too many requests; temporarily blocked", Some(s))
         }
     }
+}
+
+/// Counts how an on-demand lookup ended, for the admin pages.
+fn count_outcome(st: &AppState, r: &Result<Resolved, Response>) {
+    // A real station we don't monitor: a candidate for pinning.
+    if let Ok(r) = r
+        && !r.monitored
+    {
+        st.ops.want(&r.station.uuid, now_ts());
+    }
+    st.ops.outcome(match r {
+        Ok(r) => r.source,
+        Err(e) => match e.status() {
+            StatusCode::BAD_REQUEST => "invalid uuid",
+            StatusCode::NOT_FOUND => "unknown station",
+            StatusCode::SERVICE_UNAVAILABLE => "no budget (503)",
+            StatusCode::BAD_GATEWAY => "radio browser down",
+            _ => "error",
+        },
+    });
 }
 
 // ---------- resolving a station (monitored, cached or live) ----------
@@ -239,7 +274,9 @@ async fn resolve(st: &Arc<AppState>, uuid: &str, ip: IpAddr) -> Result<Resolved,
 // ---------- handlers ----------
 
 async fn station(State(st): State<Arc<AppState>>, Extension(ClientIp(ip)): Extension<ClientIp>, Path(uuid): Path<String>) -> Response {
-    let r = match resolve(&st, &uuid, ip).await {
+    let r = resolve(&st, &uuid, ip).await;
+    count_outcome(&st, &r);
+    let r = match r {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -281,7 +318,9 @@ async fn station(State(st): State<Arc<AppState>>, Extension(ClientIp(ip)): Exten
 }
 
 async fn station_now(State(st): State<Arc<AppState>>, Extension(ClientIp(ip)): Extension<ClientIp>, Path(uuid): Path<String>) -> Response {
-    match resolve(&st, &uuid, ip).await {
+    let r = resolve(&st, &uuid, ip).await;
+    count_outcome(&st, &r);
+    match r {
         Ok(r) => ok(json!({
             "stationuuid": r.station.uuid, "name": r.station.name, "monitored": r.monitored,
             "source": r.source, "now": now_json(&r.now),
@@ -520,12 +559,17 @@ async fn search_stations(State(st): State<Arc<AppState>>, Query(q): Query<Search
 }
 
 async fn stats(State(st): State<Arc<AppState>>) -> Response {
+    match stats_json(&st).await {
+        Ok(v) => ok(v, 60),
+        Err(e) => e,
+    }
+}
+
+/// `/json/stats`; the admin overview shows it too.
+pub(crate) async fn stats_json(st: &Arc<AppState>) -> Result<Value, Response> {
     let t = now_ts();
-    let db = match st.db.stats(t).await {
-        Ok(s) => s,
-        Err(e) => return internal(e),
-    };
-    let sched = crate::scheduler::summary(&st).await;
+    let db = st.db.stats(t).await.map_err(internal)?;
+    let sched = crate::scheduler::summary(st).await;
     let [tier1, tier2, tier3] = sched.tiers;
     let candidates = st.candidates.read().await.len();
     let (ips, banned) = st.limiter.tracked();
@@ -568,14 +612,14 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
         "memory_limit_bytes": crate::metrics::memory_limit_bytes(),
         "db_bytes": crate::metrics::db_bytes(&st.cfg.db_path),
     });
-    ok(json!({
+    Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_s": uptime,
         "monitored": tier1 + tier2 + tier3, "tier1": tier1, "tier2": tier2, "tier3": tier3,
         "candidates": candidates, "title_sources": sched.sources,
         "servers_with_status_page": st.servers.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|s| s.kind.is_some()).count(),
         "platform_checks": s.platform_checks.load(Ordering::Relaxed),
-        "check_budget_per_h": st.cfg.check_budget_per_h, "expected_checks_per_h": sched.checks_per_h.round(),
+        "check_budget_per_h": st.check_budget(), "expected_checks_per_h": sched.checks_per_h.round(),
         "tier1_interval_s": st.cfg.tier1_interval.as_secs(), "tier2_interval_s": st.cfg.tier2_interval.as_secs(),
         "tier2_after_s": st.cfg.tier2_after.as_secs(), "tier3_interval_s": st.cfg.tier3_interval.as_secs(),
         "tier3_after_s": st.cfg.tier3_after.as_secs(), "ondemand_cache_s": st.cfg.ondemand_cache.as_secs(),
@@ -587,7 +631,7 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
         "clients_tracked": ips, "clients_blocked": banned,
         "bandwidth": bandwidth,
         "process": process,
-    }), 60)
+    }))
 }
 
 async fn index() -> impl IntoResponse {

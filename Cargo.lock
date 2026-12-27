@@ -1431,6 +1431,7 @@ dependencies = [
  "httparse",
  "ipnet",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-platform-verifier",

@@ -159,6 +159,17 @@ impl Watched {
         self.titled && self.tier(cfg, now) < 3
     }
 
+    /// Why it is in tier 3: "failing" or "no title"; `None` when it isn't.
+    pub fn tier3_reason(&self, cfg: &Config, now: i64) -> Option<&'static str> {
+        if self.fails >= cfg.tier3_fails.max(1) {
+            Some("failing")
+        } else if now - self.last_title_at >= cfg.tier3_after.as_secs() as i64 {
+            Some("no title")
+        } else {
+            None
+        }
+    }
+
     pub fn tier(&self, cfg: &Config, now: i64) -> u8 {
         if self.fails >= cfg.tier3_fails.max(1) || now - self.last_title_at >= cfg.tier3_after.as_secs() as i64 {
             3
@@ -318,19 +329,38 @@ pub async fn summary(st: &AppState) -> Summary {
 /// when it is well over, and adds the next candidates while they fit.
 pub async fn rebalance(st: &Arc<AppState>) {
     let cfg = &st.cfg;
-    let budget = cfg.check_budget_per_h as f64;
+    let budget = st.check_budget() as f64;
     let now = now_ts();
+    let (pinned, excluded) = {
+        let o = st.overrides();
+        (o.pinned.clone(), o.excluded.clone())
+    };
+
+    {
+        let mut w = st.watched.write().await;
+        let gone: Vec<String> = w.keys().filter(|u| excluded.contains(*u)).cloned().collect();
+        for u in gone {
+            if let Some(x) = w.remove(&u) {
+                st.ops.event(&u, &x.name, "dropped", "excluded");
+            }
+        }
+    }
+    admit_pinned(st, &pinned, now).await;
 
     let used = summary(st).await.checks_per_h;
     {
         let mut w = st.watched.write().await;
-        let mut by_rank: Vec<(usize, String, f64)> = w.iter().map(|(u, x)| (x.rank, u.clone(), x.expected(cfg, now))).collect();
+        // Pinned stations are never dropped for the budget.
+        let mut by_rank: Vec<(usize, String, f64)> =
+            w.iter().filter(|(u, _)| !pinned.contains_key(*u)).map(|(u, x)| (x.rank, u.clone(), x.expected(cfg, now))).collect();
         by_rank.sort_by_key(|x| std::cmp::Reverse(x.0));
         let costs: Vec<f64> = by_rank.iter().map(|x| x.2).collect();
         let n = evictions(budget, used, &costs);
         if n > 0 {
             for (_, u, _) in &by_rank[..n] {
-                w.remove(u);
+                if let Some(x) = w.remove(u) {
+                    st.ops.event(u, &x.name, "dropped", format!("over the check budget (rank {})", x.rank));
+                }
             }
             tracing::info!("over the check budget ({used:.0}/h of {budget:.0}): stopped monitoring {n} stations, now {}", w.len());
             return;
@@ -352,7 +382,7 @@ pub async fn rebalance(st: &Arc<AppState>) {
         cands
             .iter()
             .enumerate()
-            .filter(|(_, c)| !w.contains_key(&c.uuid))
+            .filter(|(_, c)| !w.contains_key(&c.uuid) && !excluded.contains(&c.uuid))
             .take(want.min(ADMIT_LOOKUP_MAX))
             .map(|(i, c)| (i + 1, c.clone()))
             .collect()
@@ -380,10 +410,41 @@ pub async fn rebalance(st: &Arc<AppState>) {
     let n = fit(budget, used, &costs);
     let before = w.len();
     for (u, x) in new.into_iter().take(n) {
+        // Not while filling the set at startup: that would be hundreds of events.
+        if before > 0 && !w.contains_key(&u) {
+            st.ops.event(&u, &x.name, "monitored", format!("rank {}", x.rank));
+        }
         w.entry(u).or_insert(x);
     }
     if w.len() > before {
         tracing::info!("monitoring {} more stations, now {}", w.len() - before, w.len());
+    }
+}
+
+/// Starts monitoring the pinned stations that aren't yet, whatever the budget.
+async fn admit_pinned(st: &Arc<AppState>, pinned: &HashMap<String, Candidate>, now: i64) {
+    let missing: Vec<Candidate> = {
+        let w = st.watched.read().await;
+        pinned.values().filter(|c| !w.contains_key(&c.uuid)).cloned().collect()
+    };
+    if missing.is_empty() {
+        return;
+    }
+    let states = match st.db.watch_state(missing.iter().map(|c| c.uuid.clone()).collect(), now).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("reading station state: {e}");
+            return;
+        }
+    };
+    let ranks: HashMap<String, usize> = st.candidates.read().await.iter().enumerate().map(|(i, c)| (c.uuid.clone(), i + 1)).collect();
+    let mut w = st.watched.write().await;
+    for c in missing {
+        // Rank 0: pinned from outside the top list.
+        let rank = ranks.get(&c.uuid).copied().unwrap_or(0);
+        let x = Watched::new(&c, rank, states.get(&c.uuid).unwrap_or(&WatchState::default()), &st.cfg, now);
+        st.ops.event(&c.uuid, &c.name, "monitored", "pinned");
+        w.entry(c.uuid.clone()).or_insert(x);
     }
 }
 
@@ -418,10 +479,19 @@ pub async fn refresh_top(st: &Arc<AppState>, force: bool) {
     {
         let mut w = st.watched.write().await;
         let ranks: HashMap<&str, (usize, &Candidate)> = cands.iter().enumerate().map(|(i, c)| (c.uuid.as_str(), (i + 1, c))).collect();
-        w.retain(|u, _| ranks.contains_key(u.as_str()));
+        let pinned: std::collections::HashSet<String> = st.overrides().pinned.keys().cloned().collect();
+        w.retain(|u, x| {
+            let keep = ranks.contains_key(u.as_str()) || pinned.contains(u);
+            if !keep {
+                st.ops.event(u, &x.name, "dropped", "left the top list");
+            }
+            keep
+        });
         for (u, x) in w.iter_mut() {
-            let (rank, c) = ranks[u.as_str()];
-            x.update(c, rank, &st.cfg);
+            match ranks.get(u.as_str()) {
+                Some(&(rank, c)) => x.update(c, rank, &st.cfg),
+                None => x.rank = 0,
+            }
         }
     }
     tracing::info!("{} candidate stations", cands.len());
@@ -461,20 +531,39 @@ pub async fn run(st: Arc<AppState>) {
                     Job::Stream { title } => {
                         let out = crate::check_station(&st, &uuid, &name, &url, true, title, title && second_block).await;
                         if let Some(x) = st.watched.write().await.get_mut(&uuid) {
-                            x.stream_checked(out, &st.cfg, now_ts());
+                            let t = now_ts();
+                            let before = x.tier3_reason(&st.cfg, t);
+                            x.stream_checked(out, &st.cfg, t);
+                            tier3_event(&st, &uuid, x, before, t);
                         }
                         st.stats.scheduled_checks.fetch_add(1, Ordering::Relaxed);
                     }
                     Job::Platform(src) => {
                         let res = crate::check_platform(&st, &uuid, &name, &src, true).await;
+                        let err = res.as_ref().err().cloned();
                         if let Some(x) = st.watched.write().await.get_mut(&uuid) {
-                            x.platform_checked(res, &st.cfg, now_ts());
+                            let t = now_ts();
+                            let before = x.tier3_reason(&st.cfg, t);
+                            x.platform_checked(res, &st.cfg, t);
+                            if x.source == Source::Icy {
+                                st.ops.event(&uuid, &name, "platform", format!("{} failed {PLATFORM_FAILS_MAX} times ({}); back to ICY checks", src.name(), err.unwrap_or_default()));
+                            }
+                            tier3_event(&st, &uuid, x, before, t);
                         }
                     }
                 }
                 drop(permit);
             });
         }
+    }
+}
+
+/// An event when a check moved the station into or out of tier 3.
+fn tier3_event(st: &AppState, uuid: &str, x: &Watched, before: Option<&'static str>, now: i64) {
+    match (before, x.tier3_reason(&st.cfg, now)) {
+        (None, Some(why)) => st.ops.event(uuid, &x.name, "tier 3", why),
+        (Some(_), None) => st.ops.event(uuid, &x.name, "tier 3 left", format!("tier {}", x.tier(&st.cfg, now))),
+        _ => {}
     }
 }
 

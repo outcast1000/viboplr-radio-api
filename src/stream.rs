@@ -88,6 +88,7 @@ impl StreamClient {
     /// GETs `url`, following redirects, and returns once the response head is
     /// read. Every byte read is added to `received`.
     pub async fn get(&self, mut url: Url, received: &AtomicU64) -> Result<Response, Error> {
+        let mut hops = Vec::new();
         for _ in 0..=MAX_REDIRECTS {
             if !url_allowed(&url, self.allow_private) {
                 return Err(Error::NotAllowed);
@@ -111,6 +112,7 @@ impl StreamClient {
             let (status, headers) = parse_head(&buf[..head_len])?;
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 let location = headers.get("location").and_then(|v| v.to_str().ok()).ok_or(Error::BadResponse("redirect without location"))?;
+                hops.push((url.to_string(), status));
                 url = url.join(location).map_err(|_| Error::InvalidUrl)?;
                 continue;
             }
@@ -121,7 +123,7 @@ impl StreamClient {
             let rest = buf.split_off(head_len);
             let mut body = Body { io, chunked: chunked.then(Dechunk::default), pending: Vec::new() };
             body.push(&rest)?;
-            return Ok(Response { status, headers, body });
+            return Ok(Response { status, headers, body, url: url.to_string(), hops });
         }
         Err(Error::TooManyRedirects)
     }
@@ -232,6 +234,10 @@ pub struct Response {
     pub status: u16,
     pub headers: HeaderMap,
     body: Body,
+    /// The URL that answered, after redirects.
+    pub url: String,
+    /// The redirects followed: (URL, status).
+    pub hops: Vec<(String, u16)>,
 }
 
 impl Response {
@@ -519,6 +525,16 @@ mod tests {
 
         let p = probe(&c, &format!("{base}/loop")).await;
         assert_eq!(p.error.as_deref(), Some("redirect refused"));
+
+        // The admin's probe: what was seen on the way.
+        let (p, t) = icy::probe_traced(&c, &format!("{base}/r1"), Duration::from_secs(5), 131_072, true, true).await;
+        assert!(p.ok, "{:?}", p.error);
+        assert_eq!(t.hops.len(), 1, "{:?}", t.hops);
+        assert!(t.url.ends_with("/icy"), "{}", t.url);
+        assert!(t.headers.iter().any(|(k, v)| k == "icy-name" && v == "Test FM"), "{:?}", t.headers);
+        assert_eq!(t.meta_blocks, vec!["StreamTitle='Daft Punk - One More Time';".to_string()]);
+        let (_, t) = icy::probe_traced(&c, &format!("{base}/empty-first"), Duration::from_secs(5), 131_072, true, true).await;
+        assert_eq!(t.meta_blocks.len(), 2, "{:?}", t.meta_blocks);
     }
 
     #[tokio::test]

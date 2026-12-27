@@ -14,6 +14,7 @@ now, their history, their status and stream details. Stations are always keyed b
 
 ```bash
 cargo run --release                 # http://localhost:8080, DB at ./data/radio.sqlite
+set -a; . ./.env; set +a; cargo run --release   # with the admin login (/admin) on localhost
 cargo test --locked                 # what CI runs
 cargo test cleans_titles             # one test (or group) by name substring
 cargo test icy::                   # one module's tests
@@ -35,7 +36,9 @@ Every setting is an env var `RADIO_<NAME>`, read once in `config.rs` (`Config::f
 that does not parse falls back to the default with a warning. `.env.example` documents the main
 ones. Some exist only in `config.rs`: `RADIO_BIND`, `RADIO_DB_PATH`, `RADIO_USER_AGENT`,
 `RADIO_RB_SERVERS`, `RADIO_MAX_READ_BYTES`, `RADIO_ALLOW_PRIVATE_NETWORKS`,
-`RADIO_STATION_INFO_TTL_S`, `RADIO_BATCH_MAX`. To add a setting, add the field to `Config` and
+`RADIO_STATION_INFO_TTL_S`, `RADIO_BATCH_MAX`. The admin login's `AUTH_*` settings are the one
+exception to the prefix (see `admin/auth.rs`). Secrets use `config::Secret`, which keeps them
+out of the `Config` debug output logged at startup. To add a setting, add the field to `Config` and
 read it in `from_env`. If operators will want it, document it in `.env.example` too.
 
 ## Architecture
@@ -74,8 +77,9 @@ Modules:
   every hop's URL with `net::url_allowed` and every resolved address with `net::is_public_ip`;
   keep both. `reqwest` is used only for Radio Browser (`net::api_client`).
 - `icy.rs`: `probe` does one GET through `stream.rs`, reads at most `MAX_READ_BYTES`, parses
-  `StreamTitle` and the `icy-*` headers. `clean` splits "Artist - Title" and decides `is_song`
-  (station name, URLs, digits and the blocklist are not songs).
+  `StreamTitle` and the `icy-*` headers. `classify` splits "Artist - Title" and decides `is_song`,
+  saying why (station name, URLs, digits and the blocklist are not songs); `doubt` flags odd
+  accepted songs for the admin. `probe_traced` also returns hops, headers and metadata blocks.
 - `net.rs`: SSRF checks (`url_allowed`, `is_public_ip`). Stream URLs come from Radio Browser,
   never from clients. Any new outbound fetch of a third-party URL must check every resolved
   address and every redirect the same way.
@@ -108,6 +112,24 @@ Modules:
   which writes only `now`/`plays` via `Db::save_title`) and `status_at` for an hourly stream
   check that records status only (`with_title = false`). Three platform failures in a row send a
   station back to ICY.
+- `admin/`: the operator's pages at `/admin`, only when `Config::admin_enabled`. `auth.rs` is
+  "Log in with GitHub" ported from the github-login skill's template: a GitHub App, PKCE, a signed
+  start cookie, only verified emails in `AUTH_ALLOWED_EMAILS`, the list re-checked on every
+  request, `__Host-` cookies on https. Settings are `config::AdminAuth`, from the skill's `AUTH_*`
+  names (not `RADIO_`), validated at startup. Keep the template's checks in any change. `mod.rs` has the `guard` middleware (session or
+  401/redirect; POSTs need the session's CSRF token in `x-csrf`; `private, no-store`, CSP) and
+  the JSON API under `/admin/api`. The UI is `index.html` + `app.js` + `app.css`, plain JS with
+  no build step, compiled in with `include_str!`; station data goes into the page only as text
+  nodes. `common_headers` leaves `/admin` without CORS and out of the response byte count.
+- `ops.rs`: in-memory, bounded data the admin pages show: recent log lines (a `tracing` layer
+  installed in `main`), station events (scheduler and admin actions), rejected and doubtful
+  titles, request/check counters per minute, routes, on-demand outcomes, unmonitored uuids asked
+  about. Lost on restart by design.
+- `overrides.rs`: pinned stations (always monitored, never dropped for the budget), excluded
+  ones, the custom title blocklist and a check budget override. Stored in the `admin_*` tables,
+  loaded at start, held in `AppState::overrides` (a std `RwLock`; never hold it across `.await`).
+  `rebalance` and `refresh_top` apply them, `AppState::classify` passes the blocklist to
+  `icy::classify`, and `prune` keeps pinned stations' rows.
 - `listeners.rs`: hourly listener counts from Icecast `/status-json.xsl` and Shoutcast v2
   `/stats?json=1`, one request per server, through `stream.rs` (same address checks). Which
   servers have a page is kept in `AppState::servers`; others are asked again after a day.
