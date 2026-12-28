@@ -88,8 +88,9 @@ CREATE TABLE IF NOT EXISTS listeners (
 );
 
 -- Full-text search over artist and title, ignoring case and accents.
--- History: an index over `plays`, kept in sync by triggers (rows are only
--- inserted and deleted, never updated).
+-- History: an index over `plays`, kept in sync by triggers on insert and
+-- delete. The one update, the repetition rule's (`mark_repeated`), keeps it
+-- in step by hand; anything else that changes artist or title must too.
 CREATE VIRTUAL TABLE IF NOT EXISTS plays_fts USING fts5(
     artist, title, content = 'plays', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2'
 );
@@ -287,28 +288,130 @@ fn upsert_station(c: &Connection, s: &RbStation, top_rank: Option<i64>, now: i64
     Ok(())
 }
 
+/// The repetition rule (`RADIO_REPEAT_*`): a title a station sent more than
+/// `max` times within `window_s` seconds is not a song: a show's name, an ad
+/// or a jingle that comes back between songs. `max` 0 turns it off.
+#[derive(Debug, Clone, Copy)]
+pub struct Repeat {
+    pub max: u32,
+    pub window_s: i64,
+}
+
+impl Repeat {
+    pub const OFF: Repeat = Repeat { max: 0, window_s: 0 };
+
+    /// True when `seen` sightings within the window (this one included) are too many.
+    pub fn too_many(&self, seen: i64) -> bool {
+        self.max > 0 && seen > i64::from(self.max)
+    }
+}
+
+/// What storing a title did.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Saved {
+    /// The title differs from the previous one.
+    pub changed: bool,
+    /// It was accepted as a song, but repeats too often to be one (`Repeat`).
+    pub repeated: bool,
+}
+
+/// The station's latest play: raw, artist, title, is_song.
+type LastPlay = (String, Option<String>, Option<String>, bool);
+
+fn last_play(c: &Connection, uuid: &str) -> rusqlite::Result<Option<LastPlay>> {
+    c.query_row(
+        "SELECT raw, artist, title, is_song FROM plays WHERE uuid = ?1 ORDER BY started_at DESC, id DESC LIMIT 1",
+        [uuid],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .optional()
+}
+
+fn plays_since(c: &Connection, uuid: &str, raw: &str, since: i64) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT COUNT(*) FROM plays WHERE uuid = ?1 AND started_at > ?2 AND raw = ?3",
+        params![uuid, since, raw],
+        |r| r.get(0),
+    )
+}
+
+/// How many times `raw` is on the air within the window counting this
+/// sighting: its plays since `since`, plus one unless the station's latest
+/// play is already this title (then this is that play, still going). The
+/// stored rule and `/json/classify` both count this way.
+fn sightings(c: &Connection, uuid: &str, raw: &str, since: i64) -> rusqlite::Result<i64> {
+    let ongoing = last_play(c, uuid)?.is_some_and(|p| p.0 == raw);
+    Ok(plays_since(c, uuid, raw, since)? + i64::from(!ongoing))
+}
+
+/// A title turned down by the repetition rule, shaped like every other non-song.
+fn repeated_title(raw: &str) -> Cleaned {
+    Cleaned { artist: None, title: Some(raw.to_string()), is_song: false }
+}
+
 /// Updates `now` with a title seen at `now`, and adds a play when it changed
-/// (if `record_play`). Returns true when it changed.
-fn apply_title(c: &Connection, uuid: &str, raw: Option<&str>, cleaned: Option<Cleaned>, record_play: bool, now: i64) -> rusqlite::Result<bool> {
+/// (if `record_play`).
+///
+/// The same title back after a moment without one (an empty metadata block,
+/// stale platform data) is the play still going, not a new one: no row is
+/// added, and `now` takes that play's verdict.
+///
+/// A song the station already sent too often within the repeat window is
+/// stored as not a song, and so are its earlier plays in the window. Those
+/// are the only updates `plays` ever gets; they change `artist` and `title`,
+/// so `plays_fts` is updated by hand (it has no update trigger).
+fn apply_title(c: &Connection, uuid: &str, raw: Option<&str>, cleaned: Option<Cleaned>, record_play: bool, repeat: Repeat, now: i64) -> rusqlite::Result<Saved> {
     let prev: Option<Option<String>> = c.query_row("SELECT raw FROM now WHERE uuid = ?1", [uuid], |r| r.get(0)).optional()?;
     if prev.as_ref().is_some_and(|p| p.as_deref() == raw) {
         c.execute("UPDATE now SET checked_at = ?2 WHERE uuid = ?1", params![uuid, now])?;
-        return Ok(false);
+        return Ok(Saved::default());
     }
-    let cl = cleaned.unwrap_or(Cleaned { artist: None, title: None, is_song: false });
+    let mut cl = cleaned.unwrap_or(Cleaned { artist: None, title: None, is_song: false });
+    let mut repeated = false;
+    let mut new_play = record_play && raw.is_some();
+    if record_play
+        && let Some(raw) = raw
+    {
+        if let Some((_, artist, title, is_song)) = last_play(c, uuid)?.filter(|p| p.0 == raw) {
+            new_play = false;
+            cl = Cleaned { artist, title, is_song };
+        } else if cl.is_song && repeat.max > 0 {
+            let since = now - repeat.window_s;
+            if repeat.too_many(plays_since(c, uuid, raw, since)? + 1) {
+                repeated = true;
+                cl = repeated_title(raw);
+                mark_repeated(c, uuid, raw, since)?;
+            }
+        }
+    }
     c.execute(
         "INSERT INTO now (uuid, raw, artist, title, is_song, since, checked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
          ON CONFLICT(uuid) DO UPDATE SET raw = excluded.raw, artist = excluded.artist, title = excluded.title,
            is_song = excluded.is_song, since = excluded.since, checked_at = excluded.checked_at",
         params![uuid, raw, cl.artist, cl.title, cl.is_song, now],
     )?;
-    if record_play && let Some(raw) = raw {
+    if new_play && let Some(raw) = raw {
         c.execute(
             "INSERT INTO plays (uuid, started_at, raw, artist, title, is_song) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![uuid, now, raw, cl.artist, cl.title, cl.is_song],
         )?;
     }
-    Ok(true)
+    Ok(Saved { changed: true, repeated })
+}
+
+/// The earlier plays of a title the repetition rule turned down, as non-songs
+/// (artist none, title the raw text), with `plays_fts` kept in step.
+fn mark_repeated(c: &Connection, uuid: &str, raw: &str, since: i64) -> rusqlite::Result<()> {
+    let rows: Vec<(i64, Option<String>, Option<String>)> = c
+        .prepare("SELECT id, artist, title FROM plays WHERE uuid = ?1 AND started_at > ?2 AND raw = ?3 AND is_song = 1")?
+        .query_map(params![uuid, since, raw], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, artist, title) in rows {
+        c.execute("INSERT INTO plays_fts (plays_fts, rowid, artist, title) VALUES ('delete', ?1, ?2, ?3)", params![id, artist, title])?;
+        c.execute("UPDATE plays SET is_song = 0, artist = NULL, title = ?2 WHERE id = ?1", params![id, raw])?;
+        c.execute("INSERT INTO plays_fts (rowid, artist, title) VALUES (?1, NULL, ?2)", params![id, raw])?;
+    }
+    Ok(())
 }
 
 fn none_if_empty(s: &Option<String>) -> Option<&str> {
@@ -447,18 +550,20 @@ impl Db {
         .await
     }
 
-    /// Stores one check. Returns true when the title changed.
+    /// Stores one check. Says whether the title changed, and whether it
+    /// repeats too often to be a song (`Repeat`).
     /// `record_play`: add a history row on change (monitored stations only).
     /// `with_title`: false when another source gives this station's titles;
     /// the check then only records status and stream details.
-    pub async fn save_check(&self, uuid: String, probe: Probe, cleaned: Option<Cleaned>, record_play: bool, with_title: bool, now: i64) -> rusqlite::Result<bool> {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_check(&self, uuid: String, probe: Probe, cleaned: Option<Cleaned>, record_play: bool, with_title: bool, repeat: Repeat, now: i64) -> rusqlite::Result<Saved> {
         self.call(move |c| {
             let tx = c.transaction()?;
             tx.execute(
                 "INSERT INTO checks (uuid, at, ok, http_status, ttfb_ms, error) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![uuid, now, probe.ok, probe.http_status, probe.ttfb_ms, probe.error],
             )?;
-            let mut changed = false;
+            let mut saved = Saved::default();
             if probe.ok {
                 if let Some(info) = &probe.info {
                     tx.execute(
@@ -468,25 +573,31 @@ impl Db {
                     )?;
                 }
                 if with_title {
-                    changed = apply_title(&tx, &uuid, probe.title.as_deref(), cleaned, record_play, now)?;
+                    saved = apply_title(&tx, &uuid, probe.title.as_deref(), cleaned, record_play, repeat, now)?;
                 }
             }
             tx.commit()?;
-            Ok(changed)
+            Ok(saved)
         })
         .await
     }
 
     /// Stores a title read from a platform's metadata (`platforms.rs`), which
-    /// says nothing about the stream's status. Returns true when it changed.
-    pub async fn save_title(&self, uuid: String, raw: Option<String>, cleaned: Option<Cleaned>, record_play: bool, now: i64) -> rusqlite::Result<bool> {
+    /// says nothing about the stream's status. Says what changed, as `save_check`.
+    pub async fn save_title(&self, uuid: String, raw: Option<String>, cleaned: Option<Cleaned>, record_play: bool, repeat: Repeat, now: i64) -> rusqlite::Result<Saved> {
         self.call(move |c| {
             let tx = c.transaction()?;
-            let changed = apply_title(&tx, &uuid, raw.as_deref(), cleaned, record_play, now)?;
+            let saved = apply_title(&tx, &uuid, raw.as_deref(), cleaned, record_play, repeat, now)?;
             tx.commit()?;
-            Ok(changed)
+            Ok(saved)
         })
         .await
+    }
+
+    /// How many times `raw` is on the air on `uuid` within the window, this
+    /// sighting included (`sightings`): what the repetition rule compares.
+    pub async fn sightings(&self, uuid: String, raw: String, since: i64) -> rusqlite::Result<i64> {
+        self.call(move |c| sightings(c, &uuid, &raw, since)).await
     }
 
     /// Remembers a song's album and cover art.
@@ -962,6 +1073,75 @@ mod tests {
         // No title now: the last one is its latest play.
         assert_eq!(s["silent"], WatchState { since: Some(50), last_title_at: Some(40), first_check: Some(10), checks: 5, checks_3h: 1, fails: 3 });
         assert_eq!(s["new"], WatchState::default());
+    }
+
+    #[tokio::test]
+    async fn a_title_sent_too_often_is_not_a_song() {
+        let db = Db::open(":memory:").unwrap();
+        let repeat = Repeat { max: 3, window_s: 3600 };
+        let song = |a: &str, t: &str| Some(Cleaned { artist: Some(a.into()), title: Some(t.into()), is_song: true });
+        let show = || song("Morning Show", "with Anna");
+        // Show, song, show, song, show: three sightings are still allowed.
+        let mut at = 1000;
+        for (i, raw) in ["Morning Show - with Anna", "A - B", "Morning Show - with Anna", "C - D", "Morning Show - with Anna"].iter().enumerate() {
+            let cl = if i % 2 == 0 { show() } else { song("X", "Y") };
+            let saved = db.save_title("s".into(), Some(raw.to_string()), cl, true, repeat, at).await.unwrap();
+            assert_eq!(saved, Saved { changed: true, repeated: false }, "{raw}");
+            at += 300;
+        }
+        db.save_title("s".into(), Some("E - F".into()), song("E", "F"), true, repeat, at).await.unwrap();
+        at += 300;
+        // The fourth within the hour: not a song, nor are the earlier ones.
+        let saved = db.save_title("s".into(), Some("Morning Show - with Anna".into()), show(), true, repeat, at).await.unwrap();
+        assert_eq!(saved, Saved { changed: true, repeated: true });
+        let now = db.now("s".into()).await.unwrap().unwrap();
+        assert!(!now.is_song);
+        assert_eq!((now.artist, now.title.as_deref()), (None, Some("Morning Show - with Anna")), "shaped like any non-song");
+        let plays = db.history("s".into(), 50, None, false).await.unwrap();
+        let shows: Vec<_> = plays.iter().filter(|p| p.raw.starts_with("Morning")).collect();
+        assert_eq!(shows.len(), 4);
+        assert!(shows.iter().all(|p| !p.is_song && p.artist.is_none() && p.title.as_deref() == Some(p.raw.as_str())));
+        assert!(plays.iter().filter(|p| !p.raw.starts_with("Morning")).all(|p| p.is_song));
+        // Search follows: the show is found by its raw text, not as a song.
+        let fts: i64 = db.call(|c| c.query_row("SELECT COUNT(*) FROM plays_fts WHERE plays_fts MATCH 'anna'", [], |r| r.get(0))).await.unwrap();
+        assert_eq!(fts, 4);
+        let by_artist: i64 = db.call(|c| c.query_row("SELECT COUNT(*) FROM plays_fts WHERE plays_fts MATCH 'artist:morning'", [], |r| r.get(0))).await.unwrap();
+        assert_eq!(by_artist, 0);
+        // `/json/classify` counts the same way: the title on the air now is
+        // that play, another title would be one more sighting.
+        assert_eq!(db.sightings("s".into(), "Morning Show - with Anna".into(), at - 3600).await.unwrap(), 4);
+        assert_eq!(db.sightings("s".into(), "E - F".into(), at - 3600).await.unwrap(), 2);
+
+        // A long song whose title keeps dropping out (empty metadata blocks)
+        // is one play, not one per return.
+        for i in 0..7 {
+            let raw = (i % 2 == 0).then(|| "Long - Mix".to_string());
+            let cl = raw.as_ref().and_then(|_| song("Long", "Mix"));
+            let saved = db.save_title("f".into(), raw, cl, true, repeat, 1000 + i * 180).await.unwrap();
+            assert!(!saved.repeated);
+        }
+        let mixes = db.history("f".into(), 50, None, true).await.unwrap();
+        assert_eq!(mixes.len(), 1);
+        assert!(db.now("f".into()).await.unwrap().unwrap().is_song);
+        assert_eq!(db.sightings("f".into(), "Long - Mix".into(), 0).await.unwrap(), 1);
+
+        // Spread over more than the window, the same title stays a song.
+        for i in 0..5 {
+            let t = 100_000 + i * 2000;
+            db.save_title("o".into(), Some("Hit - Song".into()), song("Hit", "Song"), true, repeat, t).await.unwrap();
+            let saved = db.save_title("o".into(), Some("G - H".into()), song("G", "H"), true, repeat, t + 1000).await.unwrap();
+            assert!(!saved.repeated);
+        }
+        assert!(db.history("o".into(), 50, None, true).await.unwrap().iter().any(|p| p.raw == "Hit - Song"));
+
+        // Off, or not recorded (an unmonitored station): no rule.
+        for (uuid, rep, record) in [("off", Repeat::OFF, true), ("live", repeat, false)] {
+            for i in 0..6 {
+                let raw = if i % 2 == 0 { "Show - Name" } else { "I - J" };
+                let saved = db.save_title(uuid.into(), Some(raw.into()), song("a", "b"), record, rep, 1000 + i * 60).await.unwrap();
+                assert!(!saved.repeated, "{uuid}");
+            }
+        }
     }
 
     #[tokio::test]

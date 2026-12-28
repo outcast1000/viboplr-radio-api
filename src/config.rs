@@ -66,6 +66,10 @@ pub struct Config {
     pub client_ip_from: Vec<ipnet::IpNet>,
 
     pub batch_max: usize,
+    /// A title a monitored station sent more than `repeat_max` times within
+    /// `repeat_window` is not a song (a show name, an ad, a jingle); 0 = off.
+    pub repeat_max: u32,
+    pub repeat_window: Duration,
     pub history_days: u32,
     pub checks_days: u32,
 
@@ -241,6 +245,8 @@ impl Config {
                 })
                 .collect(),
             batch_max: var("BATCH_MAX", 100),
+            repeat_max: var("REPEAT_MAX", 3),
+            repeat_window: secs("REPEAT_WINDOW_S", 3600),
             history_days: var("HISTORY_DAYS", 7),
             checks_days: var("CHECKS_DAYS", 7),
             admin: AdminAuth::from_env().unwrap_or_else(|e| panic!("admin login settings: {e}")),

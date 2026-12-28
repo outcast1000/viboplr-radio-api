@@ -31,6 +31,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/json/search/now", get(search_now))
         .route("/json/search/plays", get(search_plays))
         .route("/json/search/stations", get(search_stations))
+        .route("/json/classify", get(classify))
         .route("/json/stats", get(stats))
         .layer(middleware::from_fn_with_state(st.clone(), rate_limit));
     let mut app = Router::new()
@@ -447,6 +448,60 @@ async fn now_batch(State(st): State<Arc<AppState>>, Query(q): Query<BatchQuery>)
         .map(|((u, name, _), ((_, _, n), d))| json!({ "stationuuid": u, "name": name, "monitored": w.contains_key(d), "now": now_json(n) }))
         .collect();
     ok(Value::Array(out), 30)
+}
+
+#[derive(Deserialize)]
+struct ClassifyQuery {
+    title: Option<String>,
+    uuid: Option<String>,
+    name: Option<String>,
+}
+
+/// Is this stream title a song? For a player that reads titles from the
+/// stream itself. `classify` with the station's names (what this service
+/// knows of the station, plus `name` from the client) and the admin's
+/// blocklist, then the repetition rule against the station's history. Never
+/// checks the stream; an unknown uuid just has no names or history to add.
+async fn classify(State(st): State<Arc<AppState>>, Query(q): Query<ClassifyQuery>) -> Response {
+    // Stored titles are cut at 300 characters (`icy::parse_stream_title`).
+    let raw: String = q.title.as_deref().unwrap_or("").trim().chars().take(300).collect();
+    if raw.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "give title", None);
+    }
+    let client_name: String = q.name.as_deref().unwrap_or("").trim().chars().take(200).collect();
+    let uuid = match q.uuid.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        Some(u) if !valid_uuid(u) => return err(StatusCode::BAD_REQUEST, "invalid station uuid", None),
+        Some(u) => Some(u.to_ascii_lowercase()),
+        None => None,
+    };
+    // The station's names, and those of the entry whose checks answer for it
+    // (a duplicate of a monitored stream), as the monitor classified with.
+    let (mut names, mut history) = (Vec::new(), None);
+    if let Some(u) = &uuid {
+        let data = answering(&st, &*st.watched.read().await, u);
+        for s in [u.clone(), data.clone()] {
+            match st.db.station(s).await {
+                Ok(Some(s)) => names.push(s.name),
+                Ok(None) => {}
+                Err(e) => return internal(e),
+            }
+        }
+        match st.db.stream_info(data.clone()).await {
+            Ok(info) => names.extend(info.as_ref().and_then(|i| i["icy_name"].as_str()).map(str::to_string)),
+            Err(e) => return internal(e),
+        }
+        history = Some(data);
+    }
+    names.push(client_name);
+    names.dedup();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (cl, why) = match st.verdict(history.as_deref(), &raw, &names).await {
+        Ok(v) => v,
+        Err(e) => return internal(e),
+    };
+    ok(json!({
+        "stationuuid": uuid, "raw": raw, "is_song": cl.is_song, "artist": cl.artist, "title": cl.title, "reason": why,
+    }), 60)
 }
 
 #[derive(Deserialize)]

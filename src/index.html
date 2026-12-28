@@ -29,6 +29,7 @@ and keep requests reasonable: each IP has a rate limit.</p>
 <tr><td><code>GET /json/search/now?artist=…&amp;title=…&amp;q=…</code></td><td>Stations playing a matching song now</td></tr>
 <tr><td><code>GET /json/search/plays?artist=…&amp;title=…&amp;q=…&amp;since=…</code></td><td>Matching songs from history, newest first</td></tr>
 <tr><td><code>GET /json/search/stations?artist=…&amp;title=…&amp;q=…</code></td><td>Stations playing a matching song now or this week, one per station</td></tr>
+<tr><td><code>GET /json/classify?title=…&amp;uuid=…&amp;name=…</code></td><td>Is a stream title a song? (Station names, blocklist, and a title repeated more than 3 times an hour, by default, is not one)</td></tr>
 <tr><td><code>GET /json/stats</code></td><td>Service statistics</td></tr>
 </table>
 <p>Source and documentation: <a href="https://github.com/outcast1000/viboplr-radio-api">github.com/outcast1000/viboplr-radio-api</a></p>

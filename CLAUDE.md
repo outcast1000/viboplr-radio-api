@@ -79,7 +79,12 @@ Modules:
 - `icy.rs`: `probe` does one GET through `stream.rs`, reads at most `MAX_READ_BYTES`, parses
   `StreamTitle` and the `icy-*` headers. `classify` splits "Artist - Title" and decides `is_song`,
   saying why (station name, URLs, digits and the blocklist are not songs); `doubt` flags odd
-  accepted songs for the admin. `probe_traced` also returns hops, headers and metadata blocks.
+  accepted songs for the admin. The repetition rule (`RADIO_REPEAT_*`, `db::Repeat`) is applied
+  where titles are stored (`db.rs::apply_title`: a song a monitored station sent more than
+  `REPEAT_MAX` times within the window is stored as not a song, its earlier plays in the window
+  too, shaped like any non-song) and by `AppState::verdict` for the public `/json/classify`; both
+  count through `db::sightings`. The same title back after a blank (an empty metadata block) is
+  the play still going, not a new play, so a long track whose title drops out isn't "repeated". `probe_traced` also returns hops, headers and metadata blocks.
 - `net.rs`: SSRF checks (`url_allowed`, `is_public_ip`). Stream URLs come from Radio Browser,
   never from clients. Any new outbound fetch of a third-party URL must check every resolved
   address and every redirect the same way.
@@ -99,7 +104,9 @@ Modules:
   never reaches SQLite as FTS5 syntax. The `plays_fts` and `now_fts` indexes are kept in sync by
   triggers in `SCHEMA`, and `Db::open` builds them once for databases created before search
   existed. History search orders by rowid (`plays.id` follows time), not `started_at`, so it
-  can stop at `limit`; keep plays insert-only and in time order.
+  can stop at `limit`; keep plays in time order, inserted and deleted only, except the repetition
+  rule's update (`db.rs::mark_repeated`), which keeps `plays_fts` in step by hand. Anything else
+  that changes a play's artist or title must do the same (there is no FTS update trigger).
 - `metrics.rs`: resource use for `/json/stats`. `Meter` counts bytes (total plus a rolling hour
   in one-minute buckets) for streams, Radio Browser and API responses. CPU, memory and network
   come from `/proc/self/*`, and limits from cgroup v2 `/sys/fs/cgroup`. These are Linux only, so

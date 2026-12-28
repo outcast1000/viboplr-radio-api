@@ -264,18 +264,24 @@ async fn station(State(st): State<Arc<AppState>>, Path(uuid): Path<String>) -> A
     let listeners = st.db.listeners(uuid.clone()).await.map_err(internal)?;
     let name = s.as_ref().map(|s| s.name.clone()).unwrap_or_default();
     let icy_name = info.as_ref().and_then(|i| i["icy_name"].as_str()).unwrap_or_default().to_string();
-    // Each title as the current rules see it, which may differ from when it was stored.
-    let explain = |raw: &str| {
+    // Each title as the current rules see it, which may differ from when it
+    // was stored: `classify`, then the repetition rule over the history shown.
+    let repeat = st.repeat();
+    let times: Vec<(&str, i64)> = plays.iter().map(|p| (p.raw.as_str(), p.started_at)).collect();
+    let explain = |raw: &str, at: i64| {
         let (cl, why) = st.classify(raw, &[&name, &icy_name]);
+        if cl.is_song && repeated_in(&times, raw, at, repeat) {
+            return json!({ "is_song": false, "artist": null, "title": raw, "reason": "repeated", "doubt": null });
+        }
         json!({ "is_song": cl.is_song, "artist": cl.artist, "title": cl.title, "reason": why, "doubt": crate::icy::doubt(&cl) })
     };
     let plays: Vec<Value> = plays
         .iter()
-        .map(|p| json!({ "at": p.started_at, "raw": p.raw, "artist": p.artist, "title": p.title, "is_song": p.is_song, "now_rules": explain(&p.raw) }))
+        .map(|p| json!({ "at": p.started_at, "raw": p.raw, "artist": p.artist, "title": p.title, "is_song": p.is_song, "now_rules": explain(&p.raw, p.started_at) }))
         .collect();
     let now_json = now.as_ref().map(|n| {
         json!({ "raw": n.raw, "artist": n.artist, "title": n.title, "is_song": n.is_song, "since": n.since, "checked_at": n.checked_at,
-                "album": n.album, "art_url": n.art_url, "now_rules": n.raw.as_deref().map(explain) })
+                "album": n.album, "art_url": n.art_url, "now_rules": n.raw.as_deref().map(|r| explain(r, n.since)) })
     });
     let events: Vec<Value> = st.ops.events.newest(50, |e| e.uuid == uuid).into_iter().map(|(_, e)| json!(e)).collect();
     // Duplicates (dupes.rs): which candidate is checked for this stream, or which are answered from this one.
@@ -574,9 +580,36 @@ async fn refresh_top(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({ "started": true }))
 }
 
+/// Whether the repetition rule turned down the play of `raw` at `at`, judged
+/// from the plays given (`times`: raw and start): a later (or the same) play
+/// of it at T with more than `max` plays of it in (T - window, T], `at`
+/// among them. That is how `db::apply_title` marks a title and its earlier
+/// plays.
+fn repeated_in(times: &[(&str, i64)], raw: &str, at: i64, repeat: crate::db::Repeat) -> bool {
+    if repeat.max == 0 {
+        return false;
+    }
+    let same: Vec<i64> = times.iter().filter(|(r, _)| *r == raw).map(|(_, t)| *t).collect();
+    same.iter().filter(|&&t| t >= at && t - repeat.window_s < at).any(|&t| {
+        repeat.too_many(same.iter().filter(|&&u| u <= t && u > t - repeat.window_s).count() as i64)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_plays_are_explained_as_repeated() {
+        let r = crate::db::Repeat { max: 3, window_s: 3600 };
+        let t = [("S", 4000), ("A", 3500), ("S", 3000), ("S", 2000), ("S", 1000), ("S", 9000)];
+        for at in [1000, 2000, 3000, 4000] {
+            assert!(repeated_in(&t, "S", at, r), "{at}");
+        }
+        assert!(!repeated_in(&t, "S", 9000, r), "alone in its hour");
+        assert!(!repeated_in(&t, "A", 3500, r));
+        assert!(!repeated_in(&t, "S", 1000, crate::db::Repeat::OFF));
+    }
 
     #[test]
     fn login_page_escapes_messages() {

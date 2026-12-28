@@ -103,6 +103,27 @@ impl AppState {
         icy::classify(raw, names, &self.overrides().blocklist)
     }
 
+    /// The repetition rule, from `RADIO_REPEAT_*`.
+    pub fn repeat(&self) -> db::Repeat {
+        db::Repeat { max: self.cfg.repeat_max, window_s: self.cfg.repeat_window.as_secs() as i64 }
+    }
+
+    /// The verdict on a title: `classify`, then the repetition rule against
+    /// the history of `history_uuid` (the uuid whose checks answer for the
+    /// station): a song on the air too often is not one. For the public
+    /// `/json/classify`; checks apply the same rule as they store a title,
+    /// counting the same way (`db::sightings`).
+    pub async fn verdict(&self, history_uuid: Option<&str>, raw: &str, names: &[&str]) -> Result<(icy::Cleaned, &'static str), rusqlite::Error> {
+        let (cl, why) = self.classify(raw, names);
+        let repeat = self.repeat();
+        let (true, true, Some(uuid)) = (cl.is_song, repeat.max > 0, history_uuid) else { return Ok((cl, why)) };
+        let seen = self.db.sightings(uuid.to_string(), raw.trim().to_string(), now_ts() - repeat.window_s).await?;
+        if repeat.too_many(seen) {
+            return Ok((icy::Cleaned { artist: None, title: Some(raw.trim().to_string()), is_song: false }, "repeated"));
+        }
+        Ok((cl, why))
+    }
+
     /// Keeps a new title for the admin's review when it was rejected or is doubtful.
     fn sample_title(&self, uuid: &str, name: &str, raw: &str, cl: &icy::Cleaned, why: &'static str) {
         let reason = if cl.is_song { icy::doubt(cl) } else { Some(why) };
@@ -117,6 +138,17 @@ impl AppState {
             reason,
         };
         if cl.is_song { self.ops.doubtful.push(sample) } else { self.ops.rejected.push(sample) }
+    }
+
+    /// `sample_title` for a stored title: one the repetition rule turned
+    /// down goes to the rejected list as "repeated".
+    fn sample_saved(&self, uuid: &str, name: &str, raw: &str, cl: &icy::Cleaned, why: &'static str, saved: db::Saved) {
+        if saved.repeated {
+            let not_song = icy::Cleaned { artist: None, title: Some(raw.to_string()), is_song: false };
+            self.sample_title(uuid, name, raw, &not_song, "repeated");
+        } else {
+            self.sample_title(uuid, name, raw, cl, why);
+        }
     }
 
     pub fn inflight_lock(&self, uuid: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -184,17 +216,18 @@ pub async fn check_station(st: &AppState, uuid: &str, name: &str, url: &str, rec
     }
     let (ok, title) = (probe.ok, probe.title.clone());
     let cleaned = classified.as_ref().map(|c| c.0.clone());
-    let changed = match st.db.save_check(uuid.to_string(), probe, cleaned, record_play, with_title, now_ts()).await {
-        Ok(changed) => changed,
+    let saved = match st.db.save_check(uuid.to_string(), probe, cleaned, record_play, with_title, st.repeat(), now_ts()).await {
+        Ok(saved) => saved,
         Err(e) => {
             tracing::error!("saving check for {uuid}: {e}");
-            false
+            db::Saved::default()
         }
     };
+    let changed = saved.changed;
     if changed && with_title
         && let (Some(raw), Some((cl, why))) = (&title, &classified)
     {
-        st.sample_title(uuid, name, raw, cl, why);
+        st.sample_saved(uuid, name, raw, cl, why, saved);
     }
     Outcome { ok, title: title.is_some() && with_title, changed }
 }
@@ -217,14 +250,15 @@ pub async fn check_platform(st: &AppState, uuid: &str, name: &str, src: &platfor
     {
         tracing::error!("saving art for {uuid}: {e}");
     }
-    let changed = st.db.save_title(uuid.to_string(), meta.raw.clone(), cleaned, record_play, now_ts()).await.map_err(|e| {
+    let saved = st.db.save_title(uuid.to_string(), meta.raw.clone(), cleaned, record_play, st.repeat(), now_ts()).await.map_err(|e| {
         tracing::error!("saving title for {uuid}: {e}");
         "database error".to_string()
     })?;
+    let changed = saved.changed;
     if changed
         && let (Some(raw), Some((cl, why))) = (&meta.raw, &classified)
     {
-        st.sample_title(uuid, name, raw, cl, why);
+        st.sample_saved(uuid, name, raw, cl, why, saved);
     }
     Ok((Outcome { ok: true, title: meta.raw.is_some(), changed }, meta))
 }

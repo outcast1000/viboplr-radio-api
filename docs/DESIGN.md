@@ -140,6 +140,15 @@ server, and asks a server without a page again after a day. First run on the sim
   `ARTIST~TITLE~ALBUM~YEAR~?~DURATION~START~START~STATION`; form-encoded titles (`+` for
   spaces, no whitespace), where an artist sent twice in a row is kept once. Virgin Radio
   Classic Rock's 11-field `~` layout puts the title first and is left as a non-song.
+- **Repetition (2026-12-29):** a title a monitored station sent more than `REPEAT_MAX` (3)
+  times within `REPEAT_WINDOW_S` (1 h) is not a song, whatever its shape: show names, ads and
+  jingles typed as "Artist - Title" come back between songs, songs don't (a hot rotation is
+  well under 4 plays an hour). The fourth sighting is stored as a non-song and the earlier plays
+  in the window are marked too (artist none, title the raw text, `plays_fts` updated by hand). The
+  same title back after a blank (radiojar's empty blocks, stale platform data) is the same play,
+  so a long mix isn't counted once per dropout. Only history counts, so unmonitored stations never trip it, and a
+  jingle shorter than the check interval is mostly missed. `/json/classify` gives players the
+  same verdict for the title they read from the stream.
 - An empty first ICY metadata block (radiojar sends them at random) is followed by one more
   block, when it fits in `MAX_READ_BYTES` and before the timeout. It costs up to one more
   `icy-metaint` of audio, so only title checks of stations that send titles do it: monitored

@@ -54,6 +54,7 @@ JSON, no key, no account. Please send a descriptive `User-Agent`. Times are ISO 
 | GET | `/json/search/now?artist=…&title=…&q=…` | Stations playing a matching song now |
 | GET | `/json/search/plays?artist=…&title=…&q=…&since=…&before=…` | Matching songs from history, newest first |
 | GET | `/json/search/stations?artist=…&title=…&q=…` | Stations playing a matching song now or this week, one per station |
+| GET | `/json/classify?title=…&uuid=…&name=…` | Is a stream title a song? For players that read titles from the stream |
 | GET | `/json/stats` | Service statistics: monitoring, bandwidth, CPU and memory |
 | GET | `/health` | `ok` |
 
@@ -114,6 +115,29 @@ GET /json/search/stations?q=daft%20punk
   "last_played":{"raw":"Daft Punk - Aerodynamic","artist":"Daft Punk","title":"Aerodynamic","is_song":true,"started_at":"2026-12-25T08:20:00Z"},
   "now":{"raw":"Abba - SOS","artist":"Abba","title":"SOS","is_song":true,"since":"2026-12-25T08:58:00Z","checked_at":"2026-12-25T09:02:10Z"}}]}
 ```
+
+### Is it a song?
+
+A player reads the stream's own title, a few minutes ahead of this service's checks. To know
+whether that title is a song, it can ask:
+
+```json
+GET /json/classify?uuid=b1201e74-2979-44d8-866e-02f74347a8d0&title=Radio%20Armisa%20-%20Best%20Hits
+{"stationuuid":"b1201e74-…","raw":"Radio Armisa - Best Hits","is_song":false,
+ "artist":null,"title":"Radio Armisa - Best Hits","reason":"station name"}
+```
+
+The title goes through the same rules as the titles this service stores, with the station's
+names (what this service knows of the `uuid`, plus `name` if given) and the operator's
+blocklist. On top of them, **a title a monitored station sent more than 3 times in the last
+hour is not a song** (`reason` `repeated`; both numbers are settings): a show's name, an ad or
+a jingle that comes back between songs. The same title back after a moment without one is the
+same play, not another. The rule applies to stored titles too, earlier plays in the hour
+included; a non-song has `artist` `null` and `title` the raw text. Repeats are matched on the
+exact title, so for Zeno.fm and Triton stations, whose stored titles come from the platform,
+the title a player reads from the stream may not match.
+`uuid` and `name` are optional; without them only the generic rules apply. The stream is
+never checked, so the answer is quick and costs no live check.
 
 ### Limits
 
