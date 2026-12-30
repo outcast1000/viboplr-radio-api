@@ -140,6 +140,21 @@ server, and asks a server without a page again after a day. First run on the sim
   `ARTIST~TITLE~ALBUM~YEAR~?~DURATION~START~START~STATION`; form-encoded titles (`+` for
   spaces, no whitespace), where an artist sent twice in a row is kept once. Virgin Radio
   Classic Rock's 11-field `~` layout puts the title first and is left as a non-song.
+- WALM 2 HD's `Work - Movement by Performer | WALM2 - walmradio.com` (#9): a ` | ` part that
+  is one word starting the address's host or the station's name, just before the address, is
+  promotion. After it is removed, the last ` by ` (when it follows the last separator) splits
+  off the performer, and everything before it, dashes included, is the title.
+- **The station first (#10, #12; 2026-12-30):** a title whose first part is the station is not a
+  song. Names are compared with whitespace and case ignored (`MagicFM` is `Magic FM`); a first
+  part that is the name and more counts for names of two or more words (`MagicFM Live!`), and
+  the start of the name counts when it has two or more words and contains "radio" or "FM"
+  (`Virgin Radio` on Virgin Radio Italy; `Kumar Sanu` on Kumar Sanu Radio stays an artist).
+  What follows is not split into a song even when it reads `X - Y`: in the live titles of the
+  top 1,000 it was as often a show (`SKYROCK - Difool - Le Morning`) or a layout in another
+  order (`MY RADIO DJ - Title - Film - Singers`) as Magic FM's `Artist - Title`, so Magic FM's
+  songs are left out of history rather than stored under the wrong artist. Telling the two
+  apart would need a per-station signal (does the station put its name before nearly every
+  title?), not done.
 - **Repetition (2026-12-29):** a title a monitored station sent more than `REPEAT_MAX` (3)
   times within `REPEAT_WINDOW_S` (1 h) is not a song, whatever its shape: show names, ads and
   jingles typed as "Artist - Title" come back between songs, songs don't (a hot rotation is

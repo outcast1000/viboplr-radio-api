@@ -364,6 +364,12 @@ fn tilde_fields(raw: &str) -> Option<(String, String)> {
 /// "Hosted by DJ Mike" is not a song called "Hosted".
 const CREDITS: &[&str] = &["hosted", "presented", "mixed", "powered", "brought to you", "produced", "sponsored", "selected", "curated", "programmed", "streamed", "made", "music"];
 
+/// True when the text before a " by " credits someone other than a performer.
+fn is_credit(before_by: &str) -> bool {
+    let t = before_by.trim().to_lowercase();
+    CREDITS.iter().any(|w| t == *w || t.ends_with(&format!(" {w}")))
+}
+
 /// "Joy to the World by Natalie Grant - Christmas Vinyl on walmradio.com": a
 /// last ` - ` part of the form "… on <web address>", after a "Title by
 /// Artist", is the station's promotion. Returns the "Title by Artist".
@@ -375,9 +381,102 @@ fn without_promo_tail(song: &str) -> Option<&str> {
         return None;
     }
     let (title, artist) = head.rsplit_once(" by ")?;
-    let title = title.trim().to_lowercase();
-    let credit = CREDITS.iter().any(|w| title == *w || title.ends_with(&format!(" {w}")));
-    (!title.is_empty() && !artist.trim().is_empty() && !credit).then_some(head)
+    (!title.trim().is_empty() && !artist.trim().is_empty() && !is_credit(title)).then_some(head)
+}
+
+/// Lowercase, without whitespace: "Magic FM" and "MagicFM" are the same name.
+fn compact(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
+}
+
+/// "Work - Movement by Performer | WALM2 - walmradio.com" (WALM 2 HD): the
+/// station's short name after a ` | `, then its web address, is promotion.
+/// Returns what comes before it. The short name must be one word that starts
+/// the address's host ("walm" in "walmradio") or the station's name ("WALM 2 HD").
+fn without_station_tag<'a>(s: &'a str, names: &[&str]) -> Option<&'a str> {
+    let (i, sep) = SEPARATORS.iter().filter_map(|x| s.rfind(x).map(|i| (i, *x))).max()?;
+    let address = s[i + sep.len()..].trim();
+    if !is_web_address(address) {
+        return None;
+    }
+    let (head, tag) = s[..i].rsplit_once(" | ")?;
+    let (head, tag) = (head.trim(), compact(tag));
+    if head.is_empty() || tag.chars().count() < 3 || !tag.chars().all(char::is_alphanumeric) {
+        return None;
+    }
+    let host = address.to_lowercase();
+    let host = host.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
+    let host: String = host.split('.').next().unwrap_or("").chars().filter(|c| c.is_alphabetic()).collect();
+    let letters: String = tag.chars().filter(|c| c.is_alphabetic()).collect();
+    let of_host = letters.chars().count() >= 3 && host.starts_with(&letters);
+    let of_name = names.iter().any(|n| compact(n).starts_with(&tag));
+    (of_host || of_name).then_some(head)
+}
+
+/// "Work - Movement by Performer": split on the last " by " when it follows the
+/// last separator. Everything before it, dashes included, is the title.
+fn performer_after_movement(song: &str) -> Option<(&str, &str)> {
+    let tail_at = SEPARATORS[..4].iter().filter_map(|x| song.rfind(x).map(|i| i + x.len())).max().unwrap_or(0);
+    let j = tail_at + song[tail_at..].rfind(" by ")?;
+    let (title, artist) = (&song[..j], &song[j + " by ".len()..]);
+    let last_part = &song[tail_at..j];
+    (!last_part.trim().is_empty() && !artist.trim().is_empty() && !is_credit(last_part)).then_some((artist, title))
+}
+
+/// Byte length of the start of `s` that is `name`, whitespace and case ignored,
+/// ending at a word boundary: "MagicFM Live!" starts with "Magic FM".
+fn name_prefix_len(s: &str, name: &str) -> Option<usize> {
+    let mut want = compact(name).chars().collect::<Vec<_>>().into_iter().peekable();
+    want.peek()?;
+    let mut end = 0;
+    for (i, c) in s.char_indices() {
+        if want.peek().is_none() {
+            break;
+        }
+        if c.is_whitespace() {
+            continue;
+        }
+        for lc in c.to_lowercase() {
+            if want.next() != Some(lc) {
+                return None;
+            }
+        }
+        end = i + c.len_utf8();
+    }
+    if want.peek().is_some() {
+        return None;
+    }
+    (!s[end..].chars().next().is_some_and(char::is_alphanumeric)).then_some(end)
+}
+
+/// Words that make a name sound like a station's.
+const STATION_WORDS: &[&str] = &["radio", "rádio", "radyo", "fm"];
+
+/// True when the first part is the station, not an artist: its name
+/// ("MagicFM", for "Magic FM"), its name and more ("MagicFM Live!", only for
+/// names of two or more words) or the start of its name ("Virgin Radio", for
+/// "Virgin Radio Italy", only when that start has two or more words and sounds
+/// like a station, so "Kumar Sanu" on "Kumar Sanu Radio" is still an artist).
+/// Whatever follows is not taken as a song, even an "X - Y": it is as often a
+/// show ("SKYROCK - Difool - Le Morning") or a layout in another order
+/// ("MY RADIO DJ - Title - Film - Singers") as an "Artist - Title".
+fn starts_with_station(song: &str, names: &[&str]) -> bool {
+    let Some(i) = SEPARATORS[..4].iter().filter_map(|x| song.find(x)).min() else { return false };
+    let first = song[..i].trim();
+    let words = |s: &str| s.split_whitespace().count();
+    names.iter().any(|n| {
+        let n = n.trim();
+        if compact(n).chars().count() < 4 {
+            return false;
+        }
+        match name_prefix_len(first, n) {
+            Some(len) if len == first.len() => return true,
+            Some(_) if words(n) >= 2 => return true,
+            _ => {}
+        }
+        let lf = first.to_lowercase();
+        words(first) >= 2 && compact(first).len() < compact(n).len() && STATION_WORDS.iter().any(|w| contains_words(&lf, w)) && name_prefix_len(n, first).is_some()
+    })
 }
 
 /// "Eska ROCK: Artist - Title": the station's name as a label, removed.
@@ -423,6 +522,11 @@ pub fn classify(raw: &str, names: &[&str], extra: &[String]) -> (Cleaned, &'stat
     };
     // Web addresses around a song are decoration; a title that still mentions
     // one is the station talking about itself, unless it only follows a song.
+    // WALM 2's "… by Performer | WALM2 - walmradio.com": the performer is after a " by ".
+    let (text, tagged) = match fields.is_none().then(|| without_station_tag(&text, names)).flatten() {
+        Some(head) => (head.to_string(), true),
+        None => (text, false),
+    };
     let mut song = strip_web_addresses(&text);
     let mut title_by_artist = false;
     if has_web_address(&song) {
@@ -438,6 +542,10 @@ pub fn classify(raw: &str, names: &[&str], extra: &[String]) -> (Cleaned, &'stat
         return not_song(Some(raw.to_string()), "empty field");
     }
     let song = without_label(&song, names);
+    // "MagicFM - Publicitate", "Virgin Radio - Style Rock": the station first.
+    if starts_with_station(song, names) {
+        return not_song(Some(raw.to_string()), "station name");
+    }
     let lower = song.to_lowercase();
     if song.chars().all(|c| !c.is_alphabetic()) {
         return not_song(Some(raw.to_string()), "no letters");
@@ -465,6 +573,7 @@ pub fn classify(raw: &str, names: &[&str], extra: &[String]) -> (Cleaned, &'stat
     let split = match &fields {
         Some((a, t)) => Some((a.as_str(), t.as_str())),
         None if title_by_artist => song.rsplit_once(" by ").map(|(t, a)| (a, t)),
+        None if tagged => performer_after_movement(song).or_else(|| SEPARATORS[..4].iter().find_map(|sep| song.split_once(sep))),
         None => SEPARATORS[..4].iter().find_map(|sep| song.split_once(sep)),
     };
     let Some((a, t)) = split else {
@@ -478,8 +587,8 @@ pub fn classify(raw: &str, names: &[&str], extra: &[String]) -> (Cleaned, &'stat
         return not_song(Some(raw.to_string()), "bad artist or title");
     }
     for n in names {
-        let n = n.trim().to_lowercase();
-        if n.chars().count() >= 4 && a.to_lowercase() == n {
+        let n = compact(n);
+        if n.chars().count() >= 4 && compact(a) == n {
             return not_song(Some(raw.to_string()), "artist is the station");
         }
     }
@@ -660,6 +769,71 @@ mod tests {
         not_song("Stand by Me", &[]);
         not_song("Mix by audio-joiner.com", &[]);
         not_song("Best hits by radio.co.uk - Listen on radio.co.uk", &[]);
+    }
+
+    #[test]
+    fn performer_after_the_movement() {
+        // Seen on radio.viboplr.com, 2026-12-25 (issue #9): WALM 2 HD.
+        let names = ["WALM 2 HD", ""];
+        assert_eq!(
+            song("Fountains of Rome - IV. Villa Medici Fountain at Sunset (Remastered 2021) by Fritz Reiner | WALM2 - walmradio.com", &names),
+            ("Fritz Reiner".into(), "Fountains of Rome - IV. Villa Medici Fountain at Sunset (Remastered 2021)".into())
+        );
+        assert_eq!(
+            song("My Lord, What A Mornin' - Dir. Dr. Kenneth T. Kosche by Concordia University Kammerchor | WALM2 - walmradio.com", &names),
+            ("Concordia University Kammerchor".into(), "My Lord, What A Mornin' - Dir. Dr. Kenneth T. Kosche".into())
+        );
+        assert_eq!(
+            song("Symphony Nº 1 in C Minor Op. 68 - Un Poco Sostenuto - Allegro - Meno Allegro by Maurice Abravanel | WALM2 - walmradio.com", &names),
+            ("Maurice Abravanel".into(), "Symphony Nº 1 in C Minor Op. 68 - Un Poco Sostenuto - Allegro - Meno Allegro".into())
+        );
+        assert_eq!(
+            song("The Firebird : Stravinsky: The Firebird - Infernal Dance of all Kashchei's Subject's by Shlomo Mintz | WALM2 - walmradio.com", &names),
+            ("Shlomo Mintz".into(), "The Firebird : Stravinsky: The Firebird - Infernal Dance of all Kashchei's Subject's".into())
+        );
+        assert_eq!(song("The Prodigal by Mormon Tabernacle Choir | WALM2 - walmradio.com", &names), ("Mormon Tabernacle Choir".into(), "The Prodigal".into()));
+        // The short name is told by the address alone too.
+        assert_eq!(song("The Prodigal by Mormon Tabernacle Choir | WALM2 - walmradio.com", &[]).0, "Mormon Tabernacle Choir");
+        // Without the station's tag, " by " is part of the title.
+        assert_eq!(song("The Beatles - Stand by Me | myradio.net", &[]), ("The Beatles".into(), "Stand by Me".into()));
+        // A word that is neither the address's host nor the station's name is kept.
+        assert_eq!(song("Daft Punk - Aerodynamic | Discovery - radio.fm", &[]), ("Daft Punk".into(), "Aerodynamic | Discovery".into()));
+        // With it, a performer is still needed, and a credit isn't one.
+        assert_eq!(song("Stand by Me by Ben E. King | WALM2 - walmradio.com", &names), ("Ben E. King".into(), "Stand by Me".into()));
+        not_song("Hosted by DJ Mike | WALM2 - walmradio.com", &names);
+    }
+
+    #[test]
+    fn station_name_first_is_not_a_song() {
+        // Seen on radio.viboplr.com, 2026-12-28 (issue #12): Magic FM. The
+        // name is written without its space, and the songs after it are not
+        // taken: the same shape is a show or another layout elsewhere.
+        let names = ["Magic FM", ""];
+        not_song("MagicFM - Tina Turner - GoldenEye", &names);
+        not_song("MagicFM  Live! - Always the best music", &names);
+        not_song("MagicFM - Publicitate", &names);
+        not_song("MagicFM Live! - Stiri", &names);
+        not_song("Magic FM", &names);
+        // Seen on radio.viboplr.com, 2026-12-30.
+        not_song("SKYROCK - Difool - Le Morning", &["Skyrock", ""]);
+        not_song("MY RADIO DJ - Maharaja - Govinda", &["MY RADIO DJ", ""]);
+        not_song("RADIOROSAK FM - Jangan Menilai Dari Segi Rupa", &["Radio Rosak", ""]);
+        // Whole words: "MagicFMX" is another name.
+        assert_eq!(song("MagicFMX - Publicitate", &names).0, "MagicFMX");
+        // A one-word name followed by more words is an artist ("Radio" / "Radio Head").
+        assert_eq!(song("Radio Head - Creep", &["Radio", ""]).0, "Radio Head");
+    }
+
+    #[test]
+    fn start_of_the_station_name_is_the_station() {
+        // Seen on radio.viboplr.com, 2026-12-25 (issue #10): Virgin Radio Italy's slogan.
+        let names = ["Virgin Radio Italy", ""];
+        not_song("Virgin Radio - Style Rock", &names);
+        // An artist the station is named after is still an artist.
+        assert_eq!(song("Kumar Sanu - Tujhe Dekha To", &["Kumar Sanu Radio", ""]).0, "Kumar Sanu");
+        assert_eq!(song("The Beatles - Help!", &["The Beatles Radio", ""]).0, "The Beatles");
+        // One word isn't enough to be the station.
+        assert_eq!(song("Virgin - Ain't No Sunshine", &names).0, "Virgin");
     }
 
     #[test]
