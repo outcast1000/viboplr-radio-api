@@ -6,8 +6,12 @@
 Cloudflare A record → VPS, Let's Encrypt certificate and NPM proxy host. The record was then
 switched to **proxied**.
 
-To update after CI has built a new image: `ssh` to the server, then `~/viboplr-radio-api-deploy/update.sh`.
-It pulls anonymously, because the server's saved ghcr.io login belongs to other deploys and may be expired.
+Updates are deployed by `.github/workflows/deploy.yml`: after CI is green on a push to `main`
+(its `image` job has pushed `:latest`), or on demand (`gh workflow run deploy.yml`), it runs
+`~/viboplr-radio-api-deploy/update.sh` on the server over SSH and checks `/health`. It needs the
+repository secrets `VPS_HOST`, `VPS_USER` and `VPS_SSH_PRIVATE_KEY` (`VPS_PORT` optional), the
+same ones the other viboplr deploys use. `update.sh` pulls anonymously, because the server's saved
+ghcr.io login belongs to other deploys and may be expired.
 
 Cloudflare (proxied DNS) → Nginx Proxy Manager → `viboplr-radio-api` container.
 

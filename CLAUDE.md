@@ -155,5 +155,6 @@ Modules:
 - CI (`.github/workflows/ci.yml`) runs `cargo test --locked`. On a push to `main` it then pushes
   `ghcr.io/outcast1000/viboplr-radio-api:latest`; a `vX.Y.Z` tag also pushes a semver tag.
 - Production: `docker-compose.yml` is the compose file used on the VPS. It publishes no port and
-  joins the external `nginx-proxy-manager` network. After CI has built the image, run
-  `~/viboplr-radio-api-deploy/update.sh` on the server (it pulls anonymously on purpose).
+  joins the external `nginx-proxy-manager` network. `.github/workflows/deploy.yml` runs
+  `~/viboplr-radio-api-deploy/update.sh` on the server over SSH after CI is green on `main`
+  (it pulls anonymously on purpose), then checks `/health`. Needs the `VPS_*` repository secrets.

@@ -1,0 +1,72 @@
+name: Deploy to VPS
+
+# After CI is green on a push to main (its `image` job has pushed :latest), or
+# on demand: the VPS pulls the image and restarts through
+# ~/viboplr-radio-api-deploy/update.sh, then /health is checked from outside.
+# Secrets: VPS_HOST, VPS_USER, VPS_SSH_PRIVATE_KEY (VPS_PORT optional, 22).
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  # A stateful service (SQLite) is being restarted: never kill it mid-flight.
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SSH_PRIVATE_KEY" ] || [ -z "$VPS_HOST" ]; then
+            echo "::error::VPS_HOST / VPS_USER / VPS_SSH_PRIVATE_KEY are not set on this repository." >&2
+            exit 1
+          fi
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          PORT="${VPS_PORT:-22}"
+          HOST="$(printf '%s' "$VPS_HOST" | tr -d '[:space:]')"
+          ssh-keyscan -T 10 -p "$PORT" -H "$HOST" >> ~/.ssh/known_hosts
+          if [ ! -s ~/.ssh/known_hosts ]; then
+            echo "::error::ssh-keyscan returned no host key: check VPS_HOST/VPS_PORT." >&2
+            exit 1
+          fi
+
+      - name: Pull and restart
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+        run: |
+          set -euo pipefail
+          PORT="${VPS_PORT:-22}"
+          HOST="$(printf '%s' "$VPS_HOST" | tr -d '[:space:]')"
+          ssh -i ~/.ssh/deploy_key -p "$PORT" -o StrictHostKeyChecking=yes "$VPS_USER@$HOST" \
+            'cd ~/viboplr-radio-api-deploy && ./update.sh'
+
+      - name: Health check
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 5 https://radio.viboplr.com/health; then echo; exit 0; fi
+            sleep 5
+          done
+          echo "::error::https://radio.viboplr.com/health did not answer within 150 s." >&2
+          exit 1
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
